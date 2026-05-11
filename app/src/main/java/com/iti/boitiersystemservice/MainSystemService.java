@@ -70,6 +70,14 @@ public class MainSystemService extends AccessibilityService {
     private int mqttDisconnectedCycles = 0;
     private static final int MQTT_WATCHDOG_THRESHOLD = 3; // ~3 minutes (1 min/cycle)
 
+    // Détection des connexions "half-open" : Paho dit isConnected()=true,
+    // les publish partent, mais le subscribe est mort. On considère anormal de
+    // ne RIEN recevoir pendant plus de 3 min (sachant qu'on publie un self-ping
+    // toutes les 60 s et qu'on est censé le recevoir en écho).
+    private static final long INBOUND_SILENCE_MAX_MS = 3L * 60_000L; // 3 minutes
+    private int mqttSilentCycles = 0;
+    private static final int MQTT_SILENCE_THRESHOLD = 2; // 2 cycles consécutifs silencieux
+
     /**
      * Méthode de création du Foreground Service pour empêcher la TV TCL de le tuer.
      */
@@ -254,27 +262,70 @@ public class MainSystemService extends AccessibilityService {
      */
     private void checkMqttWatchdog() {
         try {
-            if (MqttManager.isConnected()) {
-                if (mqttDisconnectedCycles > 0) {
-                    Log.i(TAG, "✅ MQTT reconnecté (après " + mqttDisconnectedCycles + " cycles).");
+            // ====== PARTIE 1 : connexion TCP/CONNACK ======
+            if (!MqttManager.isConnected()) {
+                mqttDisconnectedCycles++;
+                Log.w(TAG, "⚠️ MQTT déconnecté (cycle " + mqttDisconnectedCycles
+                        + "/" + MQTT_WATCHDOG_THRESHOLD + ").");
+                if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
+                    Log.e(TAG, "🔁 Watchdog : réinitialisation forcée du MqttManager.");
+                    mqttDisconnectedCycles = 0;
+                    mqttSilentCycles = 0;
+                    try {
+                        MqttManager.init(getApplicationContext());
+                        MqttManager.setListener((topic, message) ->
+                                new Handler(Looper.getMainLooper())
+                                        .post(() -> traiterCommandeMqtt(message, topic)));
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Réinit MQTT échouée : " + t.getMessage());
+                    }
                 }
-                mqttDisconnectedCycles = 0;
-                return;
+                return; // pas la peine de tester le silence si on est déjà déconnecté
             }
-            mqttDisconnectedCycles++;
-            Log.w(TAG, "⚠️ MQTT déconnecté (cycle " + mqttDisconnectedCycles
-                    + "/" + MQTT_WATCHDOG_THRESHOLD + ").");
-            if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
-                Log.e(TAG, "🔁 Watchdog : réinitialisation forcée du MqttManager.");
-                mqttDisconnectedCycles = 0;
-                try {
-                    MqttManager.init(getApplicationContext());
-                    MqttManager.setListener((topic, message) ->
-                            new Handler(Looper.getMainLooper())
-                                    .post(() -> traiterCommandeMqtt(message, topic)));
-                } catch (Throwable t) {
-                    Log.e(TAG, "Réinit MQTT échouée : " + t.getMessage());
+
+            if (mqttDisconnectedCycles > 0) {
+                Log.i(TAG, "✅ MQTT reconnecté (après " + mqttDisconnectedCycles + " cycles).");
+            }
+            mqttDisconnectedCycles = 0;
+
+            // ====== PARTIE 2 : self-ping pour détecter le "publish OK / subscribe mort" ======
+            // C'est le SCÉNARIO QUE TU AS OBSERVÉ HIER : heartbeat partait mais
+            // les commandes MQTT n'arrivaient plus.
+            //
+            // Étapes :
+            //   a) On publie un self-ping sur maison/selfping/<ip> auquel on est abonné.
+            //   b) S'il revient, lastInboundAt est mis à jour côté MqttManager.
+            //   c) Si lastInboundAt n'a pas bougé depuis > INBOUND_SILENCE_MAX_MS
+            //      pendant MQTT_SILENCE_THRESHOLD cycles consécutifs, on considère
+            //      la session zombie et on force un reconnect complet.
+            MqttManager.selfPing();
+
+            long silenceMs = MqttManager.getMillisSinceLastInbound();
+            if (silenceMs > INBOUND_SILENCE_MAX_MS) {
+                mqttSilentCycles++;
+                Log.w(TAG, "🤐 Aucun inbound MQTT depuis " + (silenceMs / 1000)
+                        + " s (cycle silencieux " + mqttSilentCycles
+                        + "/" + MQTT_SILENCE_THRESHOLD + ").");
+                if (mqttSilentCycles >= MQTT_SILENCE_THRESHOLD) {
+                    Log.e(TAG, "💀 Session MQTT zombie détectée : subscribe mort alors "
+                            + "que isConnected()=true. Force-reconnect.");
+                    mqttSilentCycles = 0;
+                    try {
+                        MqttManager.forceReconnect();
+                        // Réinstalle le listener au cas où la nouvelle init() ne
+                        // verrait pas le précédent (statique mais on est défensif).
+                        MqttManager.setListener((topic, message) ->
+                                new Handler(Looper.getMainLooper())
+                                        .post(() -> traiterCommandeMqtt(message, topic)));
+                    } catch (Throwable t) {
+                        Log.e(TAG, "forceReconnect échec : " + t.getMessage());
+                    }
                 }
+            } else {
+                if (mqttSilentCycles > 0) {
+                    Log.i(TAG, "✅ Inbound MQTT revenu (silence rompu).");
+                }
+                mqttSilentCycles = 0;
             }
         } catch (Throwable t) {
             Log.e(TAG, "checkMqttWatchdog : " + t.getMessage());

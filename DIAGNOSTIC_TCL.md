@@ -135,6 +135,50 @@ adb shell dumpsys deviceidle whitelist | grep com.iti
 
 ---
 
+## 5. Le heartbeat sort mais aucune commande n'arrive (subscribe mort)
+
+**Symptôme observé** : le boîtier publie bien son heartbeat sur
+`maison/heartbeat/<ip>` toutes les minutes, mais aucune commande envoyée
+sur `maison/android/actions` n'est exécutée.
+
+C'est le cas le plus vicieux : la connexion TCP est techniquement encore
+"montée" donc Paho croit que tout va bien, mais le broker a oublié nos
+abonnements (reconnexion silencieuse, broker redémarré, NAT cassé…).
+
+### Comment le fix le détecte
+
+Depuis la dernière version, le service publie un **self-ping** toutes
+les 60 s sur `maison/selfping/<ip>` (topic auquel on est abonné). Si
+ce ping ne revient pas pendant 3 minutes, on déclenche un
+`forceReconnect()` complet (disconnectForcibly + close + nouvelle init).
+
+### Vérifier que ça fonctionne en live
+
+```
+adb logcat -s BOITIER_SERVICE:* MqttManager:* | grep -E "Self-ping|silencieux|zombie|forceReconnect"
+```
+
+Tu dois voir toutes les minutes :
+```
+D MqttManager: 💓 Self-ping reçu (subscriber OK) sur maison/selfping/192.168.1.50
+```
+
+### Forcer une simulation du bug
+
+Si tu redémarres le broker mosquitto côté serveur (sans laisser le temps
+au LWT de partir), le boîtier va se retrouver "half-open". Tu dois voir :
+
+```
+W BOITIER_SERVICE: 🤐 Aucun inbound MQTT depuis 180 s (cycle silencieux 1/2)
+W BOITIER_SERVICE: 🤐 Aucun inbound MQTT depuis 240 s (cycle silencieux 2/2)
+E BOITIER_SERVICE: 💀 Session MQTT zombie détectée : subscribe mort alors que isConnected()=true. Force-reconnect.
+I MqttManager: 🔁 forceReconnect : destruction du client en cours...
+I MqttManager: ✅ Connecté au broker MQTT à la tentative #1
+I MqttManager: 🔔 Abonnements OK (tentative #1) : [maison/android/actions, maison/ip/..., maison/mac/..., maison/selfping/...]
+```
+
+---
+
 ## Commandes utiles de monitoring
 
 ```

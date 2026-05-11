@@ -35,6 +35,20 @@ public class MqttManager {
     // sans risque de fuite (on stocke uniquement le getApplicationContext()).
     private static volatile Context appContext;
 
+    // Liste des topics auxquels on doit être abonné (sert pour le resubscribe forcé).
+    // Recalculée à chaque init() pour suivre l'IP courante de la box.
+    private static volatile String[] currentSubscriptions = new String[0];
+
+    // Timestamp (System.currentTimeMillis) du DERNIER message reçu par
+    // messageArrived(). Sert au watchdog côté MainSystemService pour détecter
+    // les connexions "half-open" (Paho croit être connecté, mais le broker ne
+    // nous livre plus rien).
+    private static volatile long lastInboundAt = System.currentTimeMillis();
+
+    // Préfixe interne utilisé pour les self-pings : ces messages ne doivent PAS
+    // être transmis au listener métier, juste mettre à jour lastInboundAt.
+    public static final String SELF_PING_PREFIX = "__BOITIER_SELF_PING__:";
+
     public interface MqttMessageListener {
         void onMessageReceived(String topic, String message);
     }
@@ -130,6 +144,9 @@ public class MqttManager {
                             @Override
                             public void connectComplete(boolean reconnect, String serverURI) {
                                 Log.i(TAG, "🚀 Connexion établie (Reconnexion: " + reconnect + ")");
+                                // Au moment du connectComplete on considère que la voie
+                                // descendante est "vivante" (on vient d'accepter le CONNACK).
+                                lastInboundAt = System.currentTimeMillis();
                                 // Réabonnement systématique pour ne pas perdre les topics
                                 subscribeToTopics(myIp, myMac);
                             }
@@ -150,6 +167,20 @@ public class MqttManager {
                                     if (message == null || message.getPayload() == null) return;
                                     String payload = new String(message.getPayload());
                                     if (payload.trim().isEmpty()) return;
+
+                                    // ⚠️ TRÈS IMPORTANT : on MAJ lastInboundAt pour TOUS les
+                                    // messages, AVANT toute autre logique. Si la suite plante,
+                                    // au moins le watchdog saura que la voie subscribe vit.
+                                    lastInboundAt = System.currentTimeMillis();
+
+                                    // Self-ping : on l'avale, on ne le remonte pas au listener
+                                    // métier (sinon le switch traiterCommandeMqtt logge "Commande
+                                    // non reconnue" toutes les minutes pour rien).
+                                    if (payload.startsWith(SELF_PING_PREFIX)) {
+                                        Log.d(TAG, "💓 Self-ping reçu (subscriber OK) sur "
+                                                + topic);
+                                        return;
+                                    }
 
                                     Log.d(TAG, "📩 Message reçu sur [" + topic + "] : " + payload);
 
@@ -196,22 +227,137 @@ public class MqttManager {
         initThread.start();
     }
 
-    // Méthode d'abonnement isolée et sécurisée
+    /**
+     * Méthode d'abonnement avec retry.
+     *
+     * ⚠️ HISTORIQUE : avant, si subscribe() levait une MqttException juste après
+     * un connectComplete (cas observé : reconnection auto Paho qui acquitte le
+     * CONNACK mais dont le canal SUBSCRIBE n'est pas encore prêt), on partait
+     * définitivement sans abonnement. Résultat : le heartbeat continuait à
+     * publier (sortant OK) mais on ne recevait plus AUCUNE commande (entrant KO).
+     *
+     * Ici on retente 3 fois avec un délai croissant. Si on échoue quand même,
+     * on déclenche un forceReconnect complet, ce qui re-stabilisera le client.
+     */
     private static void subscribeToTopics(String myIp, String myMac) {
-        try {
-            if (client != null && client.isConnected()) {
-                List<String> topics = new ArrayList<>();
-                topics.add(TOPIC_ALL);
-                if (myIp != null && !myIp.equals("Indisponible")) {
-                    topics.add("maison/ip/" + myIp);
-                }
-                topics.add("maison/mac/" + myMac);
+        List<String> topics = new ArrayList<>();
+        topics.add(TOPIC_ALL);
+        if (myIp != null && !myIp.equals("Indisponible")) {
+            topics.add("maison/ip/" + myIp);
+        }
+        if (myMac != null && !myMac.isEmpty()) {
+            topics.add("maison/mac/" + myMac);
+        }
+        // On utilise un topic dédié pour le self-ping watchdog. Ainsi
+        // un publish sur ce topic nous revient en tant que message inbound,
+        // ce qui prouve que la voie SUBSCRIBE est bien vivante côté broker.
+        if (myIp != null && !myIp.equals("Indisponible")) {
+            topics.add("maison/selfping/" + myIp);
+        }
 
-                client.subscribe(topics.toArray(new String[0]));
-                Log.i(TAG, "🔔 Abonnements enregistrés avec succès : " + topics);
+        String[] topicArray = topics.toArray(new String[0]);
+        currentSubscriptions = topicArray;
+
+        for (int i = 1; i <= 3; i++) {
+            try {
+                MqttClient localClient;
+                synchronized (lock) {
+                    localClient = client;
+                }
+                if (localClient == null || !localClient.isConnected()) {
+                    Log.w(TAG, "subscribe : client non connecté à la tentative #" + i);
+                } else {
+                    // QoS 1 explicite pour éviter qu'un message soit perdu si la
+                    // connexion vacille au moment de la livraison.
+                    int[] qos = new int[topicArray.length];
+                    for (int j = 0; j < qos.length; j++) qos[j] = 1;
+                    localClient.subscribe(topicArray, qos);
+                    Log.i(TAG, "🔔 Abonnements OK (tentative #" + i + ") : " + topics);
+                    return; // succès
+                }
+            } catch (Throwable e) {
+                Log.e(TAG, "❌ Subscribe tentative #" + i + " : "
+                        + e.getClass().getSimpleName() + " - " + e.getMessage());
             }
-        } catch (MqttException e) {
-            Log.e(TAG, "❌ Erreur lors de la création des abonnements : " + e.getMessage());
+            try {
+                Thread.sleep(1000L * i);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        // 3 échecs consécutifs → la session MQTT est probablement zombie.
+        Log.e(TAG, "💀 Subscribe a échoué 3 fois. Déclenchement d'un forceReconnect.");
+        forceReconnect();
+    }
+
+    /**
+     * Renvoie le nombre de millisecondes depuis la dernière fois qu'un message
+     * MQTT (commande métier, retained, ou self-ping) est arrivé via messageArrived.
+     *
+     * Le watchdog de MainSystemService s'en sert pour détecter le cas
+     * "publish marche mais subscribe est mort" — Paho dit isConnected()=true,
+     * mais aucun message n'arrive depuis X minutes.
+     */
+    public static long getMillisSinceLastInbound() {
+        return System.currentTimeMillis() - lastInboundAt;
+    }
+
+    /**
+     * Publie un self-ping sur maison/selfping/<myIp>. Comme on est abonné à ce
+     * topic, le broker doit nous le renvoyer en moins d'une seconde si la voie
+     * SUBSCRIBE est vraiment vivante.
+     *
+     * Si après plusieurs cycles aucun ping n'est revenu (lastInboundAt n'a pas
+     * bougé), c'est que la connexion est "half-open" → le watchdog appellera
+     * forceReconnect().
+     */
+    public static void selfPing() {
+        try {
+            String myIp = getLanIp();
+            if (myIp == null || myIp.equals("Indisponible")) return;
+            String topic = "maison/selfping/" + myIp;
+            String payload = SELF_PING_PREFIX + System.currentTimeMillis();
+            publish(topic, payload);
+        } catch (Throwable t) {
+            Log.e(TAG, "selfPing : " + t.getMessage());
+        }
+    }
+
+    /**
+     * Force une reconnexion COMPLÈTE :
+     *   - disconnectForcibly (n'attend pas, n'envoie pas de DISCONNECT propre)
+     *   - close (libère les sockets)
+     *   - relance init() en tâche de fond
+     *
+     * À appeler quand on a la preuve que la session est zombie (publish OK
+     * mais subscribe mort, ou subscribe a planté 3 fois de suite).
+     */
+    public static void forceReconnect() {
+        try {
+            Log.w(TAG, "🔁 forceReconnect : destruction du client en cours...");
+            synchronized (lock) {
+                if (client != null) {
+                    try { client.disconnectForcibly(0, 0); } catch (Throwable ignored) {}
+                    try { client.close();                   } catch (Throwable ignored) {}
+                    client = null;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "forceReconnect (close) : " + t.getMessage());
+        }
+        try {
+            // Lancement d'une nouvelle init dans un thread daemon : ne pas
+            // appeler depuis le thread Paho qui détient peut-être un lock.
+            Thread t = new Thread(() -> {
+                if (appContext != null) {
+                    init(appContext);
+                }
+            }, "MqttManager-forceReconnect");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable t) {
+            Log.e(TAG, "forceReconnect (init) : " + t.getMessage());
         }
     }
 
