@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    typeAllMask déclenche le rappel onAccessibilityEvent pour CHAQUE micro-changement
+    (focus, scroll, animation TV…), ce qui finit par produire un ANR sur les boîtiers
+    TCL. On se limite aux deux events qui nous intéressent réellement :
+      - typeWindowStateChanged   : ouverture d'une fenêtre/popup (ADB, etc.)
+      - typeWindowContentChanged : contenu de la fenêtre courante mis à jour
+
+    On allonge aussi notificationTimeout (100 ms → 300 ms) pour que le système
+    regroupe les events rapprochés avant de nous les livrer (anti-spam natif).
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/app_name"
-    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="100" />
+    android:notificationTimeout="300" />

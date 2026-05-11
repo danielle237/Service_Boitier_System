@@ -12,7 +12,11 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Pour relancer le service en cas de kill par TCL Guard / Smart Manager -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -31,10 +35,15 @@
             android:name=".MainSystemService"
             android:enabled="true"
             android:exported="true"
+            android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
+
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="boitier_mqtt_listener_for_tv" />
 
             <meta-data
                 android:name="android.accessibilityservice"
@@ -45,9 +54,20 @@
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="true">
-            <intent-filter>
+            <intent-filter android:priority="999">
+                <!-- Démarrage classique -->
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <!-- Démarrage TCL / HTC / Samsung (boot rapide) -->
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <!-- Démarrage avant déverrouillage (Direct Boot, Android 7+) -->
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <!-- Après mise à jour de notre APK -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <!-- Quand la TV sort de veille -->
+                <action android:name="android.intent.action.USER_PRESENT" />
+                <!-- Réveil par alarme (auto-resurrect) -->
+                <action android:name="com.iti.boitiersystemservice.ACTION_WAKEUP" />
             </intent-filter>
         </receiver>
 
