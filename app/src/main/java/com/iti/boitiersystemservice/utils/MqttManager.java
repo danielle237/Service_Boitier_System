@@ -10,11 +10,18 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.URL;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MqttManager {
     private static final String TAG = "MqttManager";
@@ -23,17 +30,31 @@ public class MqttManager {
     private static final String PASSWORD = "210367@TunisTTTTTTT";
     private static final String TOPIC_ALL = "maison/android/actions";
 
-    // Délais de reconnexion (backoff exponentiel borné)
     private static final long RECONNECT_BASE_MS = 5_000L;     // 5 s
     private static final long RECONNECT_MAX_MS  = 60_000L;    // 1 min
 
     private static MqttClient client;
     private static MqttMessageListener messageListener;
-    private static final Object lock = new Object(); // Pour éviter les connexions simultanées
+    private static final Object lock = new Object();
     private static volatile boolean isInitializing = false;
-    // Référence sur l'app context pour pouvoir relancer une init depuis le watchdog,
-    // sans risque de fuite (on stocke uniquement le getApplicationContext()).
+
+    // ⚡ Indique si l'abonnement aux topics d'écoute est actuellement actif (Subscribed)
+    private static volatile boolean isSubscribed = false;
+
+    // Caches mémoire pour éviter de bloquer l'UI
+    private static volatile String cachedMac = "";
+    private static volatile String cachedSerial = "";
+    private static volatile String cachedWanIp = "";
+
     private static volatile Context appContext;
+
+    // Executor unique pour sérialiser les publications sortantes (évite les pics de threads)
+    private static final ExecutorService publishExecutor =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "MqttManager-publisher");
+                t.setDaemon(true);
+                return t;
+            });
 
     public interface MqttMessageListener {
         void onMessageReceived(String topic, String message);
@@ -44,8 +65,7 @@ public class MqttManager {
     }
 
     /**
-     * Renvoie true si le client Paho est instancié ET connecté au broker.
-     * Utilisé par le watchdog dans MainSystemService pour décider d'une réinit.
+     * ⚡ Retourne true si le client est physiquement connecté au Broker
      */
     public static boolean isConnected() {
         try {
@@ -57,6 +77,29 @@ public class MqttManager {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /**
+     * ⚡ NOUVEAU : Retourne l'état actuel de l'abonnement aux topics (Subscribed)
+     */
+    public static boolean isSubscribed() {
+        return isConnected() && isSubscribed;
+    }
+
+    public static String getCachedMac() {
+        return cachedMac.isEmpty() ? "N/A" : cachedMac;
+    }
+
+    public static String getCachedWanIp() {
+        return cachedWanIp.isEmpty() ? "Récupération..." : cachedWanIp;
+    }
+
+    /**
+     * Helper pour obtenir la date et l'heure actuelle de manière sécurisée (Thread-Safe)
+     */
+    private static String getCurrentDatetime() {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        return sdf.format(new Date());
     }
 
     public static void init(final Context context) {
@@ -78,10 +121,21 @@ public class MqttManager {
         Thread initThread = new Thread(() -> {
             int attempt = 0;
             try {
-                // Identification unique du client (calculée une seule fois)
-                String myMac = getRobustMacAddress(appContext);
+                if (cachedMac.isEmpty()) {
+                    cachedMac = getRobustMacAddress(appContext);
+                }
+                if (cachedSerial.isEmpty()) {
+                    cachedSerial = getSerialNumberFromSystem();
+                }
+
+                // ⚡ RÉCUPÉRATION ROBUSTE ET ASYNCHRONE DE L'IP WAN
+                if (cachedWanIp.isEmpty() || cachedWanIp.contains("Offline") || cachedWanIp.contains("Indisponible")) {
+                    startWanIpFetchLoop();
+                }
+
+                String myMac = cachedMac;
                 String myIp = getLanIp();
-                String mySerial = getSerialNumber();
+                String mySerial = cachedSerial;
 
                 String cleanMac = myMac.replace(":", "").replace("N/A", "NOMAC").trim();
                 String cleanSerial = mySerial.replace(" ", "").trim();
@@ -89,59 +143,62 @@ public class MqttManager {
 
                 final String clientId = "W2D_" + cleanMac + "_" + cleanSerial + "_" + cleanIp + "_sub";
 
-                // Boucle de connexion : on ne sort QUE quand la première connexion
-                // a réussi (Paho prendra ensuite le relais avec setAutomaticReconnect).
+                // Topic de statut basé sur l'IP LAN
+                final String statusTopic = "maison/status/" + myIp;
+
                 while (true) {
                     attempt++;
                     try {
-                        // Reconstruction du client à chaque tentative pour repartir propre
                         synchronized (lock) {
                             if (client != null) {
                                 try { client.disconnectForcibly(0, 0); } catch (Throwable ignored) {}
                                 try { client.close();                   } catch (Throwable ignored) {}
                             }
+                            isSubscribed = false; // Reset de l'état d'écoute au démarrage de connexion
                             client = new MqttClient(BROKER, clientId, new MemoryPersistence());
                         }
 
                         MqttConnectOptions options = new MqttConnectOptions();
-                        options.setAutomaticReconnect(true);   // Reconnect géré par Paho
+                        options.setAutomaticReconnect(true);
                         options.setCleanSession(true);
                         options.setUserName(USERNAME);
                         options.setPassword(PASSWORD.toCharArray());
-                        options.setConnectionTimeout(15);      // 15 s avant timeout TCP
-                        options.setKeepAliveInterval(45);      // 45 s : assez long pour ne
-                                                               // pas saturer en data, assez
-                                                               // court pour détecter une coupure.
+                        options.setConnectionTimeout(15);
+                        options.setKeepAliveInterval(45);
                         options.setMaxInflight(20);
 
-                        // LWT : si le boîtier crashe ou perd le réseau, le broker
-                        // publie automatiquement "OFFLINE" sur ce topic au bout du
-                        // keepAlive. Le dashboard sait ainsi qu'on n'est plus là.
-                        try {
-                            String lwtTopic = "maison/heartbeat/" + (myIp != null ? myIp : "unknown");
-                            String lwtPayload = "{\"status\":\"OFFLINE\",\"reason\":\"LWT\"}";
-                            options.setWill(lwtTopic,
-                                    lwtPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                                    1, false);
-                        } catch (Throwable ignored) {}
+                        // Testament LWT avec date/heure dynamiquement générée à la connexion
+                        String lwtPayload = "{"
+                                + "\"status\":\"OFFLINE\","
+                                + "\"event\":\"reboot_or_crash\","
+                                + "\"ip_lan\":\"" + myIp + "\","
+                                + "\"datetime\":\"" + getCurrentDatetime() + "\""
+                                + "}";
 
-                        // MqttCallbackExtended indispensable pour le setAutomaticReconnect
+                        options.setWill(
+                                statusTopic,
+                                lwtPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                1,
+                                true
+                        );
+
                         client.setCallback(new MqttCallbackExtended() {
                             @Override
                             public void connectComplete(boolean reconnect, String serverURI) {
-                                Log.i(TAG, "🚀 Connexion établie (Reconnexion: " + reconnect + ")");
-                                // Réabonnement systématique pour ne pas perdre les topics
+                                Log.i(TAG, "🚀 Connexion établie.");
                                 subscribeToTopics(myIp, myMac);
+
+                                if (reconnect) {
+                                    publishStatus(statusTopic, "ONLINE", "reconnection", myIp);
+                                } else {
+                                    publishStatus(statusTopic, "ONLINE", "boot", myIp);
+                                }
                             }
 
                             @Override
                             public void connectionLost(Throwable cause) {
-                                Log.e(TAG, "❌ Connexion MQTT perdue : "
-                                        + (cause != null ? cause.getMessage() : "Raison inconnue"));
-                                // On ne fait RIEN ici : Paho a setAutomaticReconnect=true
-                                // et tentera de reconnecter tout seul. En complément, le
-                                // watchdog dans MainSystemService relancera init() si
-                                // au bout de plusieurs cycles on est toujours déconnecté.
+                                Log.e(TAG, "❌ Connexion perdue.");
+                                isSubscribed = false; // Connexion coupée -> Plus d'abonnement actif
                             }
 
                             @Override
@@ -151,16 +208,12 @@ public class MqttManager {
                                     String payload = new String(message.getPayload());
                                     if (payload.trim().isEmpty()) return;
 
-                                    Log.d(TAG, "📩 Message reçu sur [" + topic + "] : " + payload);
-
                                     MqttMessageListener listener = messageListener;
                                     if (listener != null) {
                                         listener.onMessageReceived(topic, payload);
                                     }
                                 } catch (Throwable e) {
-                                    // Aucune exception ne doit faire tomber le client Paho
-                                    Log.e(TAG, "Erreur lors de la réception du message : "
-                                            + e.getMessage());
+                                    Log.e(TAG, "Erreur traitement message : " + e.getMessage());
                                 }
                             }
 
@@ -168,16 +221,12 @@ public class MqttManager {
                             public void deliveryComplete(IMqttDeliveryToken token) {}
                         });
 
-                        Log.d(TAG, "Tentative #" + attempt + " de connexion au broker...");
+                        Log.d(TAG, "Connexion au broker...");
                         client.connect(options);
-                        Log.i(TAG, "✅ Connecté au broker MQTT à la tentative #" + attempt);
-                        return; // succès, on sort de la boucle init
+                        return;
                     } catch (Throwable e) {
-                        long backoff = Math.min(RECONNECT_MAX_MS,
-                                RECONNECT_BASE_MS * (long) Math.min(8, attempt));
-                        Log.e(TAG, "❌ Tentative #" + attempt + " échouée ("
-                                + e.getClass().getSimpleName() + " : " + e.getMessage()
-                                + "). Nouvelle tentative dans " + (backoff / 1000) + " s.");
+                        isSubscribed = false;
+                        long backoff = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * (long) Math.min(8, attempt));
                         try {
                             Thread.sleep(backoff);
                         } catch (InterruptedException ie) {
@@ -196,7 +245,70 @@ public class MqttManager {
         initThread.start();
     }
 
-    // Méthode d'abonnement isolée et sécurisée
+    /**
+     * Tente de récupérer l'IP WAN en arrière-plan toutes les 15 secondes jusqu'au succès.
+     */
+    private static void startWanIpFetchLoop() {
+        Thread ipThread = new Thread(() -> {
+            int attempts = 0;
+            while (true) {
+                attempts++;
+                Log.d(TAG, "🔍 Tentative de récupération de l'IP WAN #" + attempts);
+                String ip = getExternalIpAddress();
+
+                if (ip != null && !ip.contains("Offline") && !ip.contains("Indisponible")) {
+                    cachedWanIp = ip;
+                    Log.i(TAG, "✅ IP WAN récupérée avec succès : " + cachedWanIp);
+
+                    // Une fois l'IP WAN récupérée, on met à jour notre statut MQTT en ligne
+                    try {
+                        String cleanIp = getLanIp().replace(".", "").replace("Indisponible", "0").trim();
+                        publishStatus("maison/boitier/status/" + cleanIp, "ONLINE", "wan_ip_updated", getLanIp());
+                    } catch (Throwable ignored) {}
+
+                    break; // Succès : On sort de la boucle définitivement
+                }
+
+                // Attente de 15 secondes avant la prochaine tentative (laisse le temps au Wi-Fi de se connecter)
+                try {
+                    Thread.sleep(15_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }, "WanIpFetcher");
+        ipThread.setDaemon(true);
+        ipThread.start();
+    }
+
+    private static void publishStatus(String topic, String status, String eventType, String lanIp) {
+        publishExecutor.execute(() -> {
+            try {
+                MqttClient localClient;
+                synchronized (lock) {
+                    localClient = client;
+                }
+                if (localClient != null && localClient.isConnected()) {
+                    String payload = "{"
+                            + "\"status\":\"" + status + "\","
+                            + "\"event\":\"" + eventType + "\","
+                            + "\"ip_wan\":\"" + (cachedWanIp.isEmpty() ? "En attente..." : cachedWanIp) + "\","
+                            + "\"ip_lan\":\"" + lanIp + "\","
+                            + "\"mac\":\"" + cachedMac + "\","
+                            + "\"datetime\":\"" + getCurrentDatetime() + "\""
+                            + "}";
+                    MqttMessage msg = new MqttMessage(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    msg.setQos(1);
+                    msg.setRetained(true);
+                    localClient.publish(topic, msg);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Erreur publication statut : " + t.getMessage());
+            }
+        });
+    }
+
     private static void subscribeToTopics(String myIp, String myMac) {
         try {
             if (client != null && client.isConnected()) {
@@ -206,27 +318,18 @@ public class MqttManager {
                     topics.add("maison/ip/" + myIp);
                 }
                 topics.add("maison/mac/" + myMac);
+               // client.subscribe(topics.toArray(new String[0]));
 
-                client.subscribe(topics.toArray(new String[0]));
-                Log.i(TAG, "🔔 Abonnements enregistrés avec succès : " + topics);
+                client.subscribe("maison/ip/" + myIp);
+                isSubscribed = true; // ⚡ Abonnement réussi et actif !
+                Log.i(TAG, "✍️ Abonnement aux topics d'écoute réussi.");
             }
         } catch (MqttException e) {
-            Log.e(TAG, "❌ Erreur lors de la création des abonnements : " + e.getMessage());
+            isSubscribed = false;
+            Log.e(TAG, "Erreur abonnements : " + e.getMessage());
         }
     }
 
-    /**
-     * Publication NON-BLOQUANTE qui réutilise la connexion MQTT persistante.
-     *
-     * Avant, MqttHelper.sendMqtt ouvrait une nouvelle connexion TCP par message
-     * (heartbeat toutes les 60 s, plus chaque commande) → handshake/login/disconnect
-     * en boucle, file d'attente qui s'allonge si le réseau est lent, et finalement
-     * le service paraît "bloqué" → ANR "Application ne répond pas".
-     *
-     * Ici on délègue au client déjà connecté. Si le client n'est pas prêt,
-     * on log et on abandonne ce message (un nouveau message sera envoyé au
-     * prochain cycle de heartbeat).
-     */
     public static void publish(final String topic, final String payload) {
         if (topic == null || topic.isEmpty() || payload == null) return;
         publishExecutor.execute(() -> {
@@ -235,30 +338,16 @@ public class MqttManager {
                 synchronized (lock) {
                     localClient = client;
                 }
-                if (localClient == null || !localClient.isConnected()) {
-                    Log.w(TAG, "⚠️ Publish ignoré : client MQTT non connecté (topic=" + topic + ")");
-                    return;
-                }
+                if (localClient == null || !localClient.isConnected()) return;
                 MqttMessage msg = new MqttMessage(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 msg.setQos(1);
                 localClient.publish(topic, msg);
             } catch (Throwable t) {
-                // On capture Throwable pour ne JAMAIS laisser remonter une exception
-                // qui pourrait tuer le service.
-                Log.e(TAG, "❌ Erreur publish (non fatal) : " + t.getMessage());
+                Log.e(TAG, "Erreur publish : " + t.getMessage());
             }
         });
     }
 
-    // Executor unique pour sérialiser les publications sortantes (pas de pic de threads).
-    private static final java.util.concurrent.ExecutorService publishExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "MqttManager-publisher");
-                t.setDaemon(true);
-                return t;
-            });
-
-    // Vidage de topic sécurisé contre les NullPointerExceptions
     public static void clearTopic(String targetTopic) {
         try {
             MqttClient localClient;
@@ -270,26 +359,26 @@ public class MqttManager {
                 nullMsg.setRetained(true);
                 nullMsg.setQos(1);
                 localClient.publish(targetTopic, nullMsg);
-                Log.i(TAG, "🧹 Topic vidé sur le broker : " + targetTopic);
-            } else {
-                Log.w(TAG, "⚠️ Impossible de vider le topic : client déconnecté.");
             }
         } catch (MqttException e) {
-            Log.e(TAG, "Erreur lors du vidage du topic : " + e.getMessage());
+            Log.e(TAG, "Erreur vidage topic : " + e.getMessage());
         }
     }
 
     // --- IDENTIFICATION MATÉRIELLE ---
 
-    private static String getRobustMacAddress(Context context) {
+    public static String getRobustMacAddress(Context context) {
         String id = getPropMac();
         if (isValid(id)) return id;
         id = getJavaMac();
         if (isValid(id)) return id;
         id = getFileMac();
         if (isValid(id)) return id;
-        id = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
-        return (id != null) ? "AID-" + id.toUpperCase() : "N/A";
+        if (context != null) {
+            id = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
+            if (id != null) return "AID-" + id.toUpperCase();
+        }
+        return "N/A";
     }
 
     private static boolean isValid(String mac) {
@@ -335,7 +424,7 @@ public class MqttManager {
         return "N/A";
     }
 
-    private static String getSerialNumber() {
+    private static String getSerialNumberFromSystem() {
         String serial = "NOSERIAL";
         try {
             Process p = Runtime.getRuntime().exec("getprop ro.serialno");
@@ -365,5 +454,41 @@ public class MqttManager {
             }
         } catch (Exception ignored) {}
         return "Indisponible";
+    }
+
+    public static String getExternalIpAddress() {
+        String[] apis = {
+                "https://api.ipify.org",
+                "https://ifconfig.me/ip",
+                "https://icanhazip.com"
+        };
+
+        for (String apiUrl : apis) {
+            HttpURLConnection urlConnection = null;
+            try {
+                URL url = new URL(apiUrl);
+                urlConnection = (HttpURLConnection) url.openConnection();
+                urlConnection.setConnectTimeout(6000);
+                urlConnection.setReadTimeout(6000);
+                urlConnection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+
+                int responseCode = urlConnection.getResponseCode();
+                if (responseCode == HttpURLConnection.HTTP_OK) {
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(urlConnection.getInputStream()));
+                    String ip = reader.readLine();
+                    reader.close();
+                    if (ip != null && !ip.trim().isEmpty()) {
+                        return ip.trim();
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "⚠️ API " + apiUrl + " en échec, tentative sur la suivante...");
+            } finally {
+                if (urlConnection != null) {
+                    urlConnection.disconnect();
+                }
+            }
+        }
+        return "Indisponible (Offline)";
     }
 }

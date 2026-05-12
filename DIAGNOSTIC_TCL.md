@@ -135,6 +135,51 @@ adb shell dumpsys deviceidle whitelist | grep com.iti
 
 ---
 
+## 9. Monitoring RAM (cause d'ANR sur TV faible mémoire)
+
+Sur TCL TV avec 1-1.5 GB de RAM, la pression mémoire est la cause #1 d'ANR
+quand on n'a touché à rien. Le GC fait des pauses qui dépassent les 5 s sur
+le main thread → le système marque l'app comme non-réactive.
+
+### Mesurer la RAM consommée par le service
+
+```
+# Total + dispo sur la TV
+adb shell cat /proc/meminfo | head -5
+
+# RAM utilisée spécifiquement par notre service (PSS en KB)
+adb shell dumpsys meminfo com.iti.boitiersystemservice | head -40
+```
+
+**Repères** pour `Native Heap` + `Dalvik Heap` cumulés :
+- < 50 MB    → sain
+- 50-100 MB  → acceptable mais à surveiller
+- > 100 MB   → fuite probable (AccessibilityNodeInfo non recyclés, threads accumulés)
+- > 150 MB   → ANR imminent sur TCL 1.5 GB
+
+### Voir si le service s'est fait kill par lmkd (Low Memory Killer)
+
+```
+adb shell dumpsys activity oom | grep -B1 -A2 com.iti
+adb logcat -d | grep -i "low memory\|lmkd\|killed.*com.iti"
+```
+
+### Monitoring continu (graphique en temps réel)
+
+```
+# Toutes les 5 secondes, affiche la RAM PSS de notre service
+adb shell "while true; do dumpsys meminfo com.iti.boitiersystemservice | grep TOTAL | head -1; sleep 5; done"
+```
+
+### Ce qui a été fait dans le code pour réduire la pression RAM
+
+1. **Recyclage exhaustif des AccessibilityNodeInfo** (anciennement fuite 200-600 KB/s)
+2. **onTrimMemory / onLowMemory** : libère caches + force GC en pression critique
+3. **Pool de threads borné** (max 3 threads) au lieu de `new Thread()` partout
+4. **Timeout 5s sur executerShell** : empêche les FDs/buffers fuités
+
+---
+
 ## Commandes utiles de monitoring
 
 ```

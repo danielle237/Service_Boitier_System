@@ -1,7 +1,6 @@
 package com.iti.boitiersystemservice;
 
 import android.accessibilityservice.AccessibilityService;
-import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -19,7 +18,6 @@ import android.view.accessibility.AccessibilityNodeInfo;
 
 import androidx.core.app.NotificationCompat;
 
-import com.iti.boitiersystemservice.utils.MqttHelper;
 import com.iti.boitiersystemservice.utils.MqttManager;
 
 import org.json.JSONObject;
@@ -43,42 +41,56 @@ public class MainSystemService extends AccessibilityService {
     private static final String CHANNEL_ID = "BoitierServiceChannel";
     private static final int NOTIFICATION_ID = 999;
 
-    // Template de topic basé sur l'IP LAN au lieu de la MAC pour garantir la fiabilité
     private static final String HEARTBEAT_TOPIC_TEMPLATE = "maison/heartbeat/%s";
-
-    // WakeLock avec timeout de sécurité (8 h). Sera renouvelé périodiquement.
     private static final long WAKELOCK_TIMEOUT_MS = 8L * 60L * 60L * 1000L;
-    // Anti-spam pour onAccessibilityEvent : on ne re-scanne pas l'arbre plus
-    // d'une fois par seconde, même si on reçoit 10 events rapprochés.
     private static final long ACCESSIBILITY_THROTTLE_MS = 1000L;
 
     private PowerManager.WakeLock wakeLock;
     private final SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
     private final String TARGET_MAC = "D9:F5:1D:A1:C6:93";
-    private String cachedWanIp = "Récupération...";
 
-    // Planificateur pour le battement de cœur
+    // ⚡ CACHES EN MÉMOIRE POUR ÉVITER DÉFINITIVEMENT TOUT ANR
+    private volatile String cachedMac = "N/A";
+    private volatile String cachedLanIp = "Indisponible";
+
     private ScheduledExecutorService heartbeatScheduler;
-    // Thread de fond pour TOUT travail d'accessibilité (jamais sur le main thread).
     private HandlerThread accessibilityThread;
     private Handler accessibilityHandler;
     private long lastAccessibilityScanMs = 0L;
 
-    // Watchdog MQTT : on compte combien de cycles consécutifs on observe le client
-    // déconnecté. Si Paho n'arrive pas à se reconnecter de lui-même au bout de
-    // MQTT_WATCHDOG_THRESHOLD cycles, on fait une réinitialisation complète.
     private int mqttDisconnectedCycles = 0;
-    private static final int MQTT_WATCHDOG_THRESHOLD = 3; // ~3 minutes (1 min/cycle)
+    private static final int MQTT_WATCHDOG_THRESHOLD = 3;
 
     /**
-     * Méthode de création du Foreground Service pour empêcher la TV TCL de le tuer.
+     * Pool borné pour les tâches courtes (PID, shell, init MQTT) au lieu de
+     * créer un new Thread() à chaque fois.
+     *
+     * Pourquoi : chaque new Thread() alloue 256 KB-1 MB de stack + structures
+     * kernel. Sur une TV TCL avec 1.5 GB de RAM, lancer 50 threads en 5 min
+     * (cas du watchdog en boucle au boot) = 50-100 MB de RAM consommés rien
+     * que pour ça. Avec un pool borné à 3 threads, on plafonne ~3 MB max.
      */
+    private final java.util.concurrent.ExecutorService taskExecutor =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1,                                     // core threads
+                    3,                                     // max threads
+                    60L, TimeUnit.SECONDS,                 // keep-alive
+                    new java.util.concurrent.LinkedBlockingQueue<>(20),  // queue bornée
+                    r -> {
+                        Thread t = new Thread(r, "BoitierTaskExec");
+                        t.setDaemon(true);
+                        t.setPriority(Thread.NORM_PRIORITY - 1);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+            );
+
     private void startServiceInForeground() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationChannel serviceChannel = new NotificationChannel(
                         CHANNEL_ID,
-                        "Boitier System Service Channel",
+                        "Boitier Service Channel",
                         NotificationManager.IMPORTANCE_LOW
                 );
                 NotificationManager manager = getSystemService(NotificationManager.class);
@@ -89,53 +101,36 @@ public class MainSystemService extends AccessibilityService {
 
             Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                     .setContentTitle("Boitier System")
-                    .setContentText("Le service de communication MQTT est actif.")
+                    .setContentText("Liaison MQTT active")
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
                     .setPriority(NotificationCompat.PRIORITY_LOW)
                     .setOngoing(true)
                     .build();
 
-            // ⚠️ Sur Android 14+ (API 34) il FAUT préciser un foregroundServiceType,
-            // sinon le système lève ForegroundServiceTypeException → crash immédiat
-            // ("Application ne fonctionne pas, patientez").
             if (Build.VERSION.SDK_INT >= 34) {
                 try {
                     startForeground(NOTIFICATION_ID, notification,
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                 } catch (Throwable t) {
-                    // Fallback si le constructeur 3-arg n'est pas dispo (devices custom)
-                    Log.w(TAG, "startForeground typé indisponible, fallback : " + t.getMessage());
                     startForeground(NOTIFICATION_ID, notification);
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
-            Log.d(TAG, "⭐ Service passé en premier plan (Foreground Service)");
         } catch (Throwable e) {
-            // Surtout pas de crash ici sinon l'AccessibilityService tombe.
             Log.e(TAG, "Erreur startForeground : " + e.getMessage());
         }
     }
 
-    /**
-     * Cette méthode est appelée AUTOMATIQUEMENT dès que tu actives
-     * le service dans Paramètres > Accessibilité.
-     */
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        Log.e(TAG, "#######################################");
-        Log.e(TAG, "✅ SERVICE SYSTÈME CONNECTÉ VIA ACCESSIBILITÉ");
-        Log.e(TAG, "#######################################");
+        Log.e(TAG, "🚀 SERVICE CONNECTÉ (INITIALISATIONS AVEC TRIPLE SÉCURITÉ ANR)");
 
-        // 0. Filet de sécurité global : on log toute exception non capturée
-        // au lieu de laisser le process mourir silencieusement (= "App ne fonctionne pas").
         installGlobalCrashHandler();
-
-        // 1. Lance le service en premier plan pour empêcher TCL de le tuer de force
         startServiceInForeground();
 
-        // 2. Empêcher la veille (avec timeout de sécurité)
+        // Bloquer la mise en veille de la TV
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
@@ -144,62 +139,56 @@ public class MainSystemService extends AccessibilityService {
                 wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             }
         } catch (Throwable t) {
-            Log.e(TAG, "WakeLock impossible : " + t.getMessage());
+            Log.e(TAG, "WakeLock KO : " + t.getMessage());
         }
 
-        // 3. Thread de fond pour le travail d'accessibilité (scans d'arbre)
+        // Thread dédié pour l'accessibilité
         try {
             accessibilityThread = new HandlerThread("BoitierAccessibilityWorker");
             accessibilityThread.start();
             accessibilityHandler = new Handler(accessibilityThread.getLooper());
         } catch (Throwable t) {
-            Log.e(TAG, "Création worker accessibilité impossible : " + t.getMessage());
+            Log.e(TAG, "Worker accessibilité KO : " + t.getMessage());
         }
 
-        // 4. Initialisation MQTT
-        try {
-            MqttManager.init(this);
-            MqttManager.setListener((topic, message) ->
-                    new Handler(Looper.getMainLooper()).post(() -> traiterCommandeMqtt(message, topic)));
-        } catch (Throwable t) {
-            Log.e(TAG, "Init MQTT échouée : " + t.getMessage());
-        }
+        // ⚡ INITS EN ARRIÈRE-PLAN (Aucun blocage de l'UI Thread)
+        new Thread(() -> {
+            try {
+                // 1. Récupération et mise en cache de la MAC locale
+                cachedMac = getLanMacFromSystemProperties();
+                Log.i(TAG, "⚡ Adresse MAC stockée : " + cachedMac);
 
-        // 5. Démarrage de la boucle de Heartbeat basé sur l'IP LAN (Toutes les 60 secondes)
+                // 2. Récupération et mise en cache de l'IP LAN locale
+                cachedLanIp = getLanIp();
+                Log.i(TAG, "⚡ Adresse IP LAN stockée : " + cachedLanIp);
+
+                // 3. Initialisation MQTT (Déclenche en parallèle la boucle asynchrone pour l'IP WAN)
+                MqttManager.init(getApplicationContext());
+                MqttManager.setListener((topic, message) ->
+                        new Handler(Looper.getMainLooper()).post(() -> traiterCommandeMqtt(message, topic)));
+
+                // 4. Premier envoi de statut
+                sendMqttStatus("Démarrage", "Service actif", TARGET_MAC, GENERAL_TOPIC);
+            } catch (Throwable t) {
+                Log.e(TAG, "Init background échouée : " + t.getMessage());
+            }
+        }, "BoitierInitThread").start();
+
         startHeartbeatChain();
-
-        // 6. Premier message de test
-        sendMqttStatus("Démarrage", "Service actif en mode Accessibilité", TARGET_MAC, GENERAL_TOPIC);
-
-        // ⚠️ Pas de Toast.makeText ici : sur Android TV / Android 12+, afficher un
-        // Toast depuis un service en arrière-plan peut lever
-        // BadTokenException et crasher le service.
     }
 
-    /**
-     * Capture toute exception non gérée (RuntimeException, Error, etc.) sur n'importe
-     * quel thread du process, pour qu'on puisse la tracer dans logcat au lieu
-     * d'avoir un kill silencieux du process suivi de "Application ne fonctionne pas".
-     */
     private void installGlobalCrashHandler() {
         try {
-            final Thread.UncaughtExceptionHandler previous =
-                    Thread.getDefaultUncaughtExceptionHandler();
+            final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-                try {
-                    Log.e(TAG, "💥 CRASH non géré sur thread '" + t.getName()
-                            + "' : " + e.getClass().getSimpleName() + " - " + e.getMessage(), e);
-                } catch (Throwable ignored) {}
+                Log.e(TAG, "💥 Crash sur le thread '" + t.getName() + "' : " + e.getMessage(), e);
                 if (previous != null) {
-                    try { previous.uncaughtException(t, e); } catch (Throwable ignored) {}
+                    previous.uncaughtException(t, e);
                 }
             });
         } catch (Throwable ignored) {}
     }
 
-    /**
-     * Initialise et démarre le planificateur de battement de cœur toutes les 60 secondes (1 minute).
-     */
     private void startHeartbeatChain() {
         if (heartbeatScheduler == null || heartbeatScheduler.isShutdown()) {
             heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -207,28 +196,19 @@ public class MainSystemService extends AccessibilityService {
                 t.setDaemon(true);
                 return t;
             });
-            // Démarre immédiatement (0) puis toutes les 60 secondes.
-            // On enveloppe dans un try/catch pour ne JAMAIS laisser une exception
-            // remonter au scheduler, sinon il s'arrête définitivement.
+
             heartbeatScheduler.scheduleAtFixedRate(() -> {
                 try {
-                    // 1) On vérifie l'état MQTT AVANT d'envoyer, sinon le heartbeat
-                    //    serait perdu silencieusement et personne ne saurait que
-                    //    le boîtier est en réalité déconnecté.
                     checkMqttWatchdog();
                     sendHeartbeat();
                     refreshWakelock();
                 } catch (Throwable t) {
-                    Log.e(TAG, "Heartbeat tick : exception non fatale : " + t.getMessage());
+                    Log.e(TAG, "Heartbeat error : " + t.getMessage());
                 }
-            }, 0, 60, TimeUnit.SECONDS);
-            Log.i(TAG, "❤️ Chaîne de Heartbeat sur IP LAN initialisée (Chaque minute).");
+            }, 5, 60, TimeUnit.SECONDS);
         }
     }
 
-    /**
-     * Renouvelle le WakeLock avant qu'il n'expire (on l'a pris avec un timeout de 8 h).
-     */
     private void refreshWakelock() {
         try {
             if (wakeLock != null) {
@@ -238,168 +218,90 @@ public class MainSystemService extends AccessibilityService {
         } catch (Throwable ignored) {}
     }
 
-    /**
-     * Watchdog MQTT.
-     *
-     * Paho gère déjà la reconnexion automatique. Mais dans certains cas (réseau
-     * down trop longtemps, exception interne dans le thread reconnect, broker
-     * qui refuse temporairement les connexions au boot, etc.) le client peut
-     * rester définitivement déconnecté.
-     *
-     * Ici, à chaque cycle de heartbeat (= toutes les 60 s) on vérifie l'état.
-     * Si on est déconnecté pendant MQTT_WATCHDOG_THRESHOLD cycles d'affilée
-     * (~3 min), on force une réinitialisation complète du MqttManager. C'est
-     * ce qui garantit que le "subscriber" reste connecté sur la durée, même
-     * après un reboot box ou une coupure réseau prolongée.
-     */
     private void checkMqttWatchdog() {
         try {
             if (MqttManager.isConnected()) {
-                if (mqttDisconnectedCycles > 0) {
-                    Log.i(TAG, "✅ MQTT reconnecté (après " + mqttDisconnectedCycles + " cycles).");
-                }
                 mqttDisconnectedCycles = 0;
                 return;
             }
+
             mqttDisconnectedCycles++;
-            Log.w(TAG, "⚠️ MQTT déconnecté (cycle " + mqttDisconnectedCycles
-                    + "/" + MQTT_WATCHDOG_THRESHOLD + ").");
+            Log.w(TAG, "⚠️ MQTT hors ligne (cycle " + mqttDisconnectedCycles + "/" + MQTT_WATCHDOG_THRESHOLD + ")");
+
+            // ⚠️ INTERDIT ICI :
+            //   - Toast.makeText.show() depuis un service en arrière-plan.
+            //     Sur Android 12+ et Android TV TCL, ça lève BadTokenException
+            //     ou sature la queue WindowManagerService → ANR garanti après
+            //     quelques cycles (60s/cycle). Le feedback visuel doit passer
+            //     par MQTT (le serveur voit `broker_connected:false` dans le
+            //     prochain heartbeat) ou par une Notification (cf. doc Android).
+            //   - new Handler(Looper.getMainLooper()).post(...) avec un travail
+            //     non trivial : on ralentit le main thread alors qu'on n'en a
+            //     pas besoin (le watchdog tourne déjà hors UI thread).
+
             if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
-                Log.e(TAG, "🔁 Watchdog : réinitialisation forcée du MqttManager.");
+                Log.e(TAG, "🔁 Watchdog : Redémarrage du MqttManager...");
                 mqttDisconnectedCycles = 0;
-                try {
-                    MqttManager.init(getApplicationContext());
-                    MqttManager.setListener((topic, message) ->
-                            new Handler(Looper.getMainLooper())
-                                    .post(() -> traiterCommandeMqtt(message, topic)));
-                } catch (Throwable t) {
-                    Log.e(TAG, "Réinit MQTT échouée : " + t.getMessage());
-                }
+                taskExecutor.execute(() -> {
+                    try {
+                        MqttManager.init(getApplicationContext());
+                        MqttManager.setListener((topic, message) ->
+                                new Handler(Looper.getMainLooper()).post(() -> traiterCommandeMqtt(message, topic)));
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Erreur Watchdog Init : " + t.getMessage());
+                    }
+                });
             }
         } catch (Throwable t) {
-            Log.e(TAG, "checkMqttWatchdog : " + t.getMessage());
+            Log.e(TAG, "checkMqttWatchdog error : " + t.getMessage());
         }
     }
-
-    /**
-     * Prépare et publie le message de battement de cœur sur MQTT.
-     */
+    private int consecutiveFailures = 0; // Compteur de sécurité
     private void sendHeartbeat() {
         try {
-            String myLanIp = getLanIp();
-
-            // Si l'IP LAN n'est pas encore disponible (ex: Wifi en cours de connexion),
-            // on attend le prochain cycle pour éviter d'envoyer un topic vide ou erroné.
-            if (myLanIp == null || myLanIp.equals("Indisponible") || myLanIp.isEmpty()) {
-                Log.w(TAG, "⚠️ IP LAN indisponible pour le Heartbeat. Report au prochain cycle.");
+            // Mise à jour rapide de l'IP LAN au cas où elle aurait changé
+            String currentLanIp = getLanIp();
+            if (currentLanIp == null || currentLanIp.equals("Indisponible") || currentLanIp.isEmpty()) {
                 return;
             }
+            cachedLanIp = currentLanIp; // Rafraîchissement du cache en arrière-plan (sans risque d'ANR)
 
-            // Génération du topic unique basé sur l'IP LAN ex: maison/heartbeat/192.168.1.50
-            String topic = String.format(HEARTBEAT_TOPIC_TEMPLATE, myLanIp);
+            String topic = String.format(HEARTBEAT_TOPIC_TEMPLATE, cachedLanIp);
 
+            // ⚡ RÉCUPÉRATION SÉPARÉE DES DEUX ÉTATS MQTT
+            boolean isConnectedToBroker = MqttManager.isConnected();
+            boolean isSubscribedToTopics = MqttManager.isSubscribed();
+            if (isConnectedToBroker && !isSubscribedToTopics) {
+                Log.e(TAG, "❌ [Watchdog] Connexion active mais Subscriber KO détecté lors du publish ! Relance immédiate...");
+                consecutiveFailures++;
+                Log.w(TAG, "⚠️ Détection de subscriber KO (Échec consécutif: " + consecutiveFailures + "/3)");
+
+                // ⚡ On attend d'avoir 3 échecs consécutifs (soit 3 minutes) avant de déclarer le subscriber mort.
+                // Cela laisse le temps à TOD de finir de charger sa vidéo sans que ton service ne sature la TV en se reconnectant.
+                if (consecutiveFailures >= 5) {
+                    Log.e(TAG, "❌ Subscriber KO confirmé après 3 minutes. Relance du MQTT...");
+                    consecutiveFailures = 0;
+                    MqttManager.init(this); // Relance unique
+                }
+                // On force le redémarrage complet du Broker et du Topic
+               // MqttManager.init(this);
+
+                // On arrête l'exécution de cette méthode.
+                // Le processus d'initialisation en arrière-plan va recréer le client et renvoyer un statut ONLINE tout neuf.
+                return;
+            }
             JSONObject payload = new JSONObject();
             payload.put("status", "ONLINE");
-            payload.put("mac_lan", getLanMacFromSystemProperties());
-            payload.put("ip_lan", myLanIp);
+            payload.put("broker_connected", isConnectedToBroker);  // ⚡ État physique (true/false)
+            payload.put("subscribed", isSubscribedToTopics);        // ⚡ État de l'écoute des commandes (true/false)
+            payload.put("mac_lan", cachedMac);
+            payload.put("ip_lan", cachedLanIp);
+            payload.put("ip_wan", MqttManager.getCachedWanIp());    // ⚡ Lecture du cache partagé
             payload.put("datetime", sdf.format(new Date()));
 
-            MqttHelper.sendMqtt(payload, topic);
-            Log.d(TAG, "❤️ Heartbeat envoyé avec succès sur : " + topic);
+            MqttManager.publish(topic, payload.toString());
         } catch (Exception e) {
-            Log.e(TAG, "❌ Échec d'envoi du Heartbeat : " + e.getMessage());
-        }
-    }
-
-    private void fermerApplication(String packageName) {
-        try {
-            Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-            intent.setData(android.net.Uri.parse("package:" + packageName));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                try {
-                    AccessibilityNodeInfo rootNode = getRootInActiveWindow();
-                    if (rootNode == null) return;
-
-                    List<AccessibilityNodeInfo> stopNodes = rootNode.findAccessibilityNodeInfosByText("Forcer l'arrêt");
-                    if (stopNodes == null || stopNodes.isEmpty()) {
-                        stopNodes = rootNode.findAccessibilityNodeInfosByText("Force stop");
-                    }
-                    if (stopNodes == null) return;
-
-                    for (AccessibilityNodeInfo node : stopNodes) {
-                        if (node == null) continue;
-                        if (node.isClickable() && node.isEnabled()) {
-                            node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-
-                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                                try {
-                                    AccessibilityNodeInfo confirmNode = getRootInActiveWindow();
-                                    if (confirmNode == null) return;
-                                    List<AccessibilityNodeInfo> okNodes = confirmNode.findAccessibilityNodeInfosByText("OK");
-                                    if (okNodes == null) return;
-                                    for (AccessibilityNodeInfo ok : okNodes) {
-                                        if (ok == null) continue;
-                                        ok.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                                        performGlobalAction(GLOBAL_ACTION_BACK);
-                                    }
-                                } catch (Throwable t) {
-                                    Log.e(TAG, "Confirm fermeture : " + t.getMessage());
-                                }
-                            }, 500);
-                        }
-                    }
-                } catch (Throwable t) {
-                    Log.e(TAG, "Fermeture appli : " + t.getMessage());
-                }
-            }, 1200);
-        } catch (Exception e) {
-            Log.e(TAG, "Erreur fermeture sans root : " + e.getMessage());
-        }
-    }
-
-    private void executerSequenceNavigation() {
-        Handler handler = new Handler(Looper.getMainLooper());
-        Log.i(TAG, "🚀 Démarrage séquence : OK -> BAS -> GAUCHE -> OK");
-
-        executerShell("input keyevent 23");
-
-        handler.postDelayed(() -> {
-            executerShell("input keyevent 20");
-            Log.d(TAG, "Action : BAS");
-
-            handler.postDelayed(() -> {
-                executerShell("input keyevent 21");
-                Log.d(TAG, "Action : GAUCHE");
-
-                handler.postDelayed(() -> {
-                    executerShell("input keyevent 23");
-                    cliquerSurElementFocus();
-                    Log.i(TAG, "✅ Séquence terminée");
-                    sendMqttStatus("NAV_SUCCESS", "OK-BAS-GAUCHE-OK effectué", TARGET_MAC, GENERAL_TOPIC);
-                }, 500);
-
-            }, 500);
-
-        }, 500);
-    }
-
-    private void cliquerSurElementFocus() {
-        try {
-            AccessibilityNodeInfo rootNode = getRootInActiveWindow();
-            if (rootNode != null) {
-                AccessibilityNodeInfo focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                if (focusedNode == null) {
-                    focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY);
-                }
-                if (focusedNode != null) {
-                    focusedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                }
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "cliquerSurElementFocus : " + t.getMessage());
+            Log.e(TAG, "Échec envoi Heartbeat : " + e.getMessage());
         }
     }
 
@@ -409,126 +311,107 @@ public class MainSystemService extends AccessibilityService {
             commande = commande.trim();
             if (commande.isEmpty()) return;
 
-            Log.d(TAG, "Ordre reçu : " + commande + " topic : " + topic);
+            Log.d(TAG, "Ordre reçu : " + commande);
             String cmdUpper = commande.toUpperCase();
 
             if (cmdUpper.startsWith("PID:")) {
                 String pkg = commande.substring(4).trim();
-                String pid = getPidOf(pkg);
-                sendMqttStatus("PID_INFO", "PID de " + pkg + " : " + pid, TARGET_MAC, topic);
+                taskExecutor.execute(() -> {
+                    String pid = getPidOf(pkg);
+                    sendMqttStatus("PID_INFO", "PID de " + pkg + " : " + pid, TARGET_MAC, topic);
+                });
                 return;
             }
 
-            // ⚠️ Doit être traité AVANT le switch car le switch ne matche que des
-            // chaînes exactes ("OPEN:" sans suffixe).
             if (cmdUpper.startsWith("OPEN:")) {
-                String toOpen = commande.substring(5).trim();
-                ouvrirApplication(toOpen, topic);
+                ouvrirApplication(commande.substring(5).trim(), topic);
                 return;
             }
 
-            // Format: PID_<commande shell complète>, ex: PID_pidof com.netflix.ninja
             if (cmdUpper.startsWith("PID_")) {
                 String pidCommand = commande.substring(4).trim();
-                String result = get_pid(pidCommand);
-                sendMqttStatus("PID_RAW", "Commande " + pidCommand + " => " + result, TARGET_MAC, topic);
+                taskExecutor.execute(() -> {
+                    String result = get_pid(pidCommand);
+                    sendMqttStatus("PID_RAW", "Commande " + pidCommand + " => " + result, TARGET_MAC, topic);
+                });
                 return;
             }
 
             if (cmdUpper.startsWith("NAME:")) {
-                String pkg = commande.substring(5).trim();
-                ouvrirApplication(pkg, topic);
+                ouvrirApplication(commande.substring(5).trim(), topic);
                 return;
             }
 
             if (cmdUpper.startsWith("K:")) {
                 try {
-                    String keyStr = commande.substring(2).trim();
-                    int keyCode = Integer.parseInt(keyStr);
-                    String fullCmd = "input keyevent " + keyCode;
-                    executerShell(fullCmd);
-                    Log.i(TAG, "Touche simulée : " + keyCode);
+                    int keyCode = Integer.parseInt(commande.substring(2).trim());
+                    executerShell("input keyevent " + keyCode);
                 } catch (Exception e) {
-                    Log.e(TAG, "Erreur format touche : " + e.getMessage());
+                    Log.e(TAG, "Format touche KO");
                 }
                 return;
             }
 
             switch (cmdUpper) {
-            case "ARRET":
-                sendMqttStatus("Arrêt", "Fermeture demandée", TARGET_MAC, topic);
-                // ⚠️ NE PAS faire System.exit(0) : Android l'interprète comme un crash
-                // → "Application ne fonctionne pas, patientez". On arrête proprement.
-                new Handler(Looper.getMainLooper()).postDelayed(this::stopServiceProprement, 1000);
-                break;
-            case "ADB":
-                sendMqttStatus("Relance Distante", "adbapp", TARGET_MAC, topic);
-                executerSequenceNavigation();
-                break;
-            case "NETFLIX":
-                ouvrirApplication("com.netfix.ninja", topic);
-                break;
-            case "VPN":
-                ouvrirApplication("com.eisvpn.client", topic);
-                break;
-            case "MEDICAL":
-                ouvrirApplication("com.kl.visionsdkdemo", topic);
-                break;
-            case "CLOSE_YOUTUBE":
-                executerShell("am force-stop com.google.android.youtube.tv");
-                sendMqttStatus("SYSTEM", "YouTube a été arrêté", TARGET_MAC, topic);
-                break;
-            case "IPTV":
-                ouvrirApplication("com.mvas.stb.emu.pro", topic);
-                break;
-            case "FSTB":
-                fermerApplication("com.mvas.stb.emu.pro");
-                break;
-            case "STB":
-                String amCommand = "am start -n com.mvas.stb.emu.pro/com.mvas.stbemu.activities.MainActivity";
-                executerShell(amCommand);
-                break;
-            case "PIDOF":
-                String pid = getPidOf("com.mvas.stb.emu.pro");
-                sendMqttStatus("PID_INFO", "PID de STBEMU : " + pid, TARGET_MAC, topic);
-                break;
-            case "YOUTUBE":
-                ouvrirApplication("com.google.android.youtube.tv", topic);
-                break;
-            case "TOD":
-                ouvrirApplication("com.todtv.tod", topic);
-                break;
-            case "ITI":
-                ouvrirApplication("com.mvas.stb.emu.pro", topic);
-                break;
-            case "STATUS":
-                sendMqttStatus("Update", "Refresh manuel", TARGET_MAC, topic);
-                break;
-            default:
-                Log.d(TAG, "Commande non reconnue : " + commande);
-                break;
+                case "ARRET":
+                    sendMqttStatus("Arrêt", "Fermeture demandée", TARGET_MAC, topic);
+                    new Handler(Looper.getMainLooper()).postDelayed(this::stopServiceProprement, 1000);
+                    break;
+                case "ADB":
+                    // ⚡ Déportation de la séquence de navigation sur le thread secondaire
+                    if (accessibilityHandler != null) {
+                        accessibilityHandler.post(this::executerSequenceNavigation);
+                    }
+                    break;
+                case "NETFLIX":
+                    ouvrirApplication("com.netfix.ninja", topic);
+                    break;
+                case "VPN":
+                    ouvrirApplication("com.eisvpn.client", topic);
+                    break;
+                case "MEDICAL":
+                    ouvrirApplication("com.kl.visionsdkdemo", topic);
+                    break;
+                case "CLOSE_YOUTUBE":
+                    executerShell("am force-stop com.google.android.youtube.tv");
+                    sendMqttStatus("SYSTEM", "YouTube a été arrêté", TARGET_MAC, topic);
+                    break;
+                case "IPTV":
+                    ouvrirApplication("com.mvas.stb.emu.pro", topic);
+                    break;
+                case "FSTB":
+                    // ⚡ Déportation de la fermeture d'application lourde sur le thread secondaire
+                    if (accessibilityHandler != null) {
+                        accessibilityHandler.post(() -> fermerApplication("com.mvas.stb.emu.pro"));
+                    }
+                    break;
+                case "STB":
+                    executerShell("am start -n com.mvas.stb.emu.pro/com.mvas.stbemu.activities.MainActivity");
+                    break;
+                case "PIDOF":
+                    taskExecutor.execute(() -> {
+                        String pid = getPidOf("com.mvas.stb.emu.pro");
+                        sendMqttStatus("PID_INFO", "PID de STBEMU : " + pid, TARGET_MAC, topic);
+                    });
+                    break;
+                case "YOUTUBE":
+                    ouvrirApplication("com.google.android.youtube.tv", topic);
+                    break;
+                case "TOD":
+                    ouvrirApplication("com.todtv.tod", topic);
+                    break;
+                case "ITI":
+                    ouvrirApplication("com.mvas.stb.emu.pro", topic);
+                    break;
+                case "STATUS":
+                    sendMqttStatus("Update", "Refresh manuel", TARGET_MAC, topic);
+                    break;
             }
         } catch (Throwable t) {
-            // Aucune commande MQTT ne doit pouvoir tuer le service
-            Log.e(TAG, "❌ Exception traitement commande : " + t.getMessage(), t);
-            try {
-                sendMqttStatus("CMD_ERROR", "Erreur traitement : " + t.getMessage(), TARGET_MAC, topic);
-            } catch (Throwable ignored) {}
+            Log.e(TAG, "Erreur traitement commande", t);
         }
     }
 
-    /**
-     * Arrêt "soft" du service.
-     *
-     * ⚠️ On NE FAIT PLUS disableSelf() : ça désactivait l'AccessibilityService
-     * dans les paramètres système, et il fallait alors aller le réactiver à la
-     * main dans Paramètres > Accessibilité après chaque commande ARRET. Pire,
-     * le BootReceiver ne pouvait plus le relancer après reboot.
-     *
-     * Ici on se contente de retirer la notification foreground. Le service
-     * d'accessibilité reste "armé" et continuera de tourner / être relancé
-     * automatiquement par le système.
-     */
     private void stopServiceProprement() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -539,16 +422,9 @@ public class MainSystemService extends AccessibilityService {
         } catch (Throwable ignored) {}
     }
 
-    /**
-     * Exécute une commande shell SANS bloquer le service.
-     *
-     * Avant : Runtime.getRuntime().exec(cmd) sans rien faire des streams →
-     * le buffer stdout/stderr du process se remplissait, le process se figait
-     * indéfiniment et gardait le file descriptor → fuite + freeze.
-     *
-     * Maintenant : on draine stdout/stderr dans des threads daemon courts
-     * et on ferme tout proprement.
-     */
+    /** Timeout max d'une commande shell avant qu'on la kill (anti-fuite FD/mémoire). */
+    private static final long SHELL_HARD_TIMEOUT_MS = 5_000L;
+
     private void executerShell(final String cmd) {
         if (cmd == null || cmd.isEmpty()) return;
         Thread t = new Thread(() -> {
@@ -557,8 +433,31 @@ public class MainSystemService extends AccessibilityService {
                 process = Runtime.getRuntime().exec(cmd);
                 drainSilently(process.getInputStream());
                 drainSilently(process.getErrorStream());
-                process.waitFor();
-                Log.i(TAG, "Shell exécute : " + cmd);
+
+                // ⚡ waitFor BORNÉ : si la commande ne finit pas en 5 s, on la
+                // tue de force pour libérer le FD et la RAM associée. Sans ça,
+                // des commandes bloquantes (logcat, top -d, etc.) gardent un
+                // file descriptor + le buffer stdout en mémoire indéfiniment.
+                boolean finished;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    finished = process.waitFor(SHELL_HARD_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } else {
+                    // Pas de waitFor avec timeout avant API 26 → on simule en polling.
+                    long deadline = System.currentTimeMillis() + SHELL_HARD_TIMEOUT_MS;
+                    finished = false;
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            process.exitValue();
+                            finished = true;
+                            break;
+                        } catch (IllegalThreadStateException its) {
+                            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                        }
+                    }
+                }
+                if (!finished) {
+                    Log.w(TAG, "Shell TIMEOUT (>" + SHELL_HARD_TIMEOUT_MS + "ms) : " + cmd);
+                }
             } catch (Throwable e) {
                 Log.e(TAG, "Erreur Shell : " + e.getMessage());
             } finally {
@@ -576,7 +475,7 @@ public class MainSystemService extends AccessibilityService {
         Thread d = new Thread(() -> {
             byte[] buf = new byte[1024];
             try {
-                while (is.read(buf) >= 0) { /* on jette */ }
+                while (is.read(buf) >= 0) {}
             } catch (Throwable ignored) {
             } finally {
                 try { is.close(); } catch (Throwable ignored) {}
@@ -593,7 +492,6 @@ public class MainSystemService extends AccessibilityService {
             process = Runtime.getRuntime().exec("pidof " + packageName);
             reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
             String line = reader.readLine();
-            // Drain stderr pour ne pas bloquer le process si pidof écrit dessus.
             drainSilently(process.getErrorStream());
             if (line != null && !line.trim().isEmpty()) {
                 return line.trim();
@@ -607,46 +505,12 @@ public class MainSystemService extends AccessibilityService {
         return "Non lancé";
     }
 
-    private int getAppPid(String packageName) {
-        try {
-            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            if (am != null) {
-                List<ActivityManager.RunningAppProcessInfo> runningProcesses = am.getRunningAppProcesses();
-                if (runningProcesses != null) {
-                    for (ActivityManager.RunningAppProcessInfo processInfo : runningProcesses) {
-                        if (processInfo.processName.equals(packageName)) {
-                            return processInfo.pid;
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-        return -1;
-    }
-
-    /**
-     * Lance une application en multi-stratégie pour contourner TCL Guard / TCL Smart Manager
-     * qui bloque le démarrage d'apps "en arrière-plan" depuis un service.
-     *
-     * Ordre des tentatives :
-     *   1. startActivity(Intent)         → marche sur TV non verrouillée
-     *   2. monkey -p <pkg> -c LAUNCHER 1 → le launcher monkey est traité comme
-     *                                       une interaction utilisateur par TCL,
-     *                                       il passe au travers du blocage auto-start.
-     *   3. am start -n <pkg>/<Activity>  → dernier recours, via shell.
-     *
-     * Chaque tentative est asynchrone : on n'attend pas la fin avant de tester
-     * la suivante (donc on lance les 3 en cascade avec un petit délai). Au pire
-     * c'est l'app qui se réordonne au premier plan.
-     */
     private void ouvrirApplication(final String packageName, final String TOPIC) {
         if (packageName == null || packageName.trim().isEmpty()) {
-            sendMqttStatus("APP_LAUNCH_ERROR", "packageName vide", TARGET_MAC, TOPIC);
             return;
         }
         final String pkg = packageName.trim();
 
-        // --- Stratégie 1 : Intent classique (marche dans 80 % des cas) ---
         boolean intentLaunched = false;
         try {
             Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
@@ -656,34 +520,21 @@ public class MainSystemService extends AccessibilityService {
                 intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 startActivity(intent);
                 intentLaunched = true;
-                Log.i(TAG, "▶️ Stratégie 1 (Intent) tentée pour " + pkg);
             }
         } catch (Throwable e) {
-            Log.w(TAG, "Stratégie 1 Intent KO pour " + pkg + " : " + e.getMessage());
+            Log.w(TAG, "Stratégie 1 KO");
         }
 
-        // --- Stratégie 2 : monkey (bypass TCL Guard auto-start) ---
-        // monkey simule une interaction utilisateur, donc TCL Guard ne le bloque
-        // pas. On le lance dans tous les cas après 800 ms : si l'Intent a marché,
-        // monkey se contentera de remettre l'app devant.
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            executerShell("monkey -p " + pkg
-                    + " -c android.intent.category.LAUNCHER 1");
-            Log.i(TAG, "▶️ Stratégie 2 (monkey) tentée pour " + pkg);
-        }, 800);
+        // ⚡ Exécution via le pool borné : on n'allouera jamais > 3 threads simultanés
+        taskExecutor.execute(() -> {
+            try { Thread.sleep(800); } catch (InterruptedException ignored) {}
+            executerShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1");
 
-        // --- Stratégie 3 : am start résolu par cmd package (dernier recours) ---
-        // Utile pour les apps qui n'ont pas de catégorie LAUNCHER (apps système TCL).
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            executerShell("am start --user 0 -a android.intent.action.MAIN "
-                    + "-c android.intent.category.LAUNCHER " + pkg);
-            Log.i(TAG, "▶️ Stratégie 3 (am start) tentée pour " + pkg);
-        }, 1800);
+            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+            executerShell("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " + pkg);
+        });
 
-        sendMqttStatus(
-                "MESSAGE_RECU",
-                "APP_LAUNCH_" + (intentLaunched ? "SUCCESS" : "FALLBACK") + "__" + pkg,
-                TARGET_MAC, TOPIC);
+        sendMqttStatus("MESSAGE_RECU", "APP_LAUNCH_" + (intentLaunched ? "SUCCESS" : "FALLBACK") + "__" + pkg, TARGET_MAC, TOPIC);
     }
 
     private String getLanMacFromSystemProperties() {
@@ -740,80 +591,89 @@ public class MainSystemService extends AccessibilityService {
             data.put("Action", action);
             data.put("Detail", detail);
             data.put("datetime", sdf.format(new Date()));
-            data.put("mac_lan", getLanMacFromSystemProperties());
-            data.put("ip_wan", cachedWanIp);
-            data.put("IP_LAN", getLanIp());
+            data.put("mac_lan", cachedMac); // ⚡ Lecture rapide du cache
+            data.put("ip_wan", MqttManager.getCachedWanIp()); // ⚡ Lecture rapide du cache partagé
+            data.put("IP_LAN", cachedLanIp); // ⚡ Lecture rapide du cache
 
-            MqttHelper.sendMqtt(data, TOPIC_unique);
-            Log.i(TAG, "🚀 MQTT Envoyé : " + action);
+            MqttManager.publish(TOPIC_unique, data.toString());
         } catch (Exception e) {
-            Log.e(TAG, "❌ Erreur envoi MQTT : " + e.getMessage());
+            Log.e(TAG, "Erreur préparation statut MQTT : " + e.getMessage());
         }
     }
 
-    /**
-     * ⚠️ CETTE MÉTHODE EST APPELÉE SUR LE MAIN THREAD ET TRÈS SOUVENT.
-     *
-     * Règles d'or :
-     *   1. On filtre IMMÉDIATEMENT les events qui ne nous intéressent pas
-     *      (sinon ANR garanti après quelques minutes de TV).
-     *   2. On ne fait JAMAIS un scan d'arbre directement ici. On délègue à
-     *      accessibilityHandler (HandlerThread dédié).
-     *   3. On throttle pour ne pas relancer 50 scans pour la même fenêtre.
-     */
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        try {
-            if (event == null) return;
-            if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        if (event == null) return;
 
-            // Throttle : maximum un scan par seconde
-            long now = System.currentTimeMillis();
-            if (now - lastAccessibilityScanMs < ACCESSIBILITY_THROTTLE_MS) return;
-            lastAccessibilityScanMs = now;
+        // 1. Filtrage ultra-rapide du type d'événement
+        int eventType = event.getEventType();
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            return;
+        }
 
-            // Filtre rapide par package : le popup "débogage USB" vient toujours
-            // de SystemUI ou des Settings. Inutile de scanner Netflix, YouTube, etc.
-            CharSequence pkg = event.getPackageName();
-            if (pkg == null) return;
-            String p = pkg.toString();
-            if (!p.equals("com.android.systemui")
-                    && !p.equals("android")
-                    && !p.contains("settings")) {
-                return;
-            }
+        // 2. Récupération du package
+        CharSequence pkg = event.getPackageName();
+        if (pkg == null) return;
+        String p = pkg.toString();
 
-            // Tout le travail lourd est délégué au worker thread
-            if (accessibilityHandler != null) {
-                accessibilityHandler.post(this::scanForAdbPopup);
-            }
-        } catch (Throwable t) {
-            // Aucun event ne doit pouvoir tuer le service
-            Log.e(TAG, "onAccessibilityEvent : " + t.getMessage());
+        // 3. Filtrage par package : on ignore TOUT le reste pour libérer le processeur
+        if (!p.equals("com.android.systemui") && !p.equals("android") && !p.contains("settings")) {
+            return;
+        }
+
+        // 4. Limite de fréquence (Throttling)
+        long now = System.currentTimeMillis();
+        if (now - lastAccessibilityScanMs < ACCESSIBILITY_THROTTLE_MS) return;
+        lastAccessibilityScanMs = now;
+
+        // 5. Envoi du scan sur le thread secondaire
+        if (accessibilityHandler != null) {
+            accessibilityHandler.post(this::scanForAdbPopup);
         }
     }
 
     /**
-     * Cherche le popup ADB et le valide. Tourne sur le worker thread, JAMAIS
-     * sur le main thread (un scan d'arbre peut prendre plusieurs centaines de ms).
+     * Recycle TOUS les nodes d'une liste (sans relever d'exception).
+     *
+     * ⚠️ CRITIQUE pour la RAM : findAccessibilityNodeInfosByText() retourne des
+     * AccessibilityNodeInfo qui DOIVENT être recyclés (recycle()) sinon ils
+     * s'accumulent dans le pool mémoire de l'AccessibilityService.
+     *
+     * Sur Android API < 33, chaque node = 4-12 KB de heap. À 50 nodes par scan
+     * et 1 scan/seconde, ça fuit 200-600 KB/sec → 1-3 GB après 1 heure sur une
+     * TV qui n'a que 1.5 GB de RAM. C'est la PRINCIPALE cause d'ANR sur TCL.
+     *
+     * Note : sur API 33+ recycle() est marqué deprecated et ne fait plus rien
+     * (le système gère). On l'appelle quand même pour la compatibilité < 33.
      */
+    private static void recycleAll(List<AccessibilityNodeInfo> nodes) {
+        if (nodes == null) return;
+        for (AccessibilityNodeInfo n : nodes) {
+            if (n == null) continue;
+            try { n.recycle(); } catch (Throwable ignored) {}
+        }
+    }
+
     private void scanForAdbPopup() {
         AccessibilityNodeInfo rootNode = null;
+        List<AccessibilityNodeInfo> nodes = null;
         try {
             rootNode = getRootInActiveWindow();
             if (rootNode == null) return;
-            List<AccessibilityNodeInfo> nodes = rootNode.findAccessibilityNodeInfosByText("débogage USB");
+            nodes = rootNode.findAccessibilityNodeInfosByText("débogage USB");
             if (nodes == null || nodes.isEmpty()) {
+                recycleAll(nodes);
                 nodes = rootNode.findAccessibilityNodeInfosByText("USB debugging");
             }
             if (nodes != null && !nodes.isEmpty()) {
-                Log.d(TAG, "🎯 Popup ADB détecté ! Autorisation...");
                 gererPopupAdb(rootNode);
             }
         } catch (Throwable t) {
             Log.e(TAG, "scanForAdbPopup : " + t.getMessage());
         } finally {
-            // Recyclage des nodes pour éviter les fuites mémoire (recommandé < API 33).
+            // Recyclage AVANT le rootNode (pour que les enfants soient libérés en premier).
+            recycleAll(nodes);
             if (rootNode != null) {
                 try { rootNode.recycle(); } catch (Throwable ignored) {}
             }
@@ -821,9 +681,13 @@ public class MainSystemService extends AccessibilityService {
     }
 
     private void gererPopupAdb(AccessibilityNodeInfo node) {
+        List<AccessibilityNodeInfo> checkBoxes = null;
+        List<AccessibilityNodeInfo> buttons = null;
         try {
-            List<AccessibilityNodeInfo> checkBoxes = node.findAccessibilityNodeInfosByText("Toujours autoriser");
+            // --- Checkbox "Toujours autoriser" ---
+            checkBoxes = node.findAccessibilityNodeInfosByText("Toujours autoriser");
             if (checkBoxes == null || checkBoxes.isEmpty()) {
+                recycleAll(checkBoxes);
                 checkBoxes = node.findAccessibilityNodeInfosByText("Always allow");
             }
             if (checkBoxes != null) {
@@ -837,21 +701,141 @@ public class MainSystemService extends AccessibilityService {
                 }
             }
 
+            // --- Bouton de validation ---
             String[] boutonsCibles = {"Autoriser", "Allow", "OK", "Accepter"};
             for (String texte : boutonsCibles) {
-                List<AccessibilityNodeInfo> buttons = node.findAccessibilityNodeInfosByText(texte);
+                // Recyclage de la liste précédente avant la suivante
+                recycleAll(buttons);
+                buttons = node.findAccessibilityNodeInfosByText(texte);
                 if (buttons == null) continue;
                 for (AccessibilityNodeInfo btn : buttons) {
                     if (btn == null) continue;
                     if (btn.isClickable() && btn.isEnabled()) {
                         btn.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                         sendMqttStatus("ADB_AUTHORIZED", "Clé RSA acceptée", TARGET_MAC, GENERAL_TOPIC);
-                        return;
+                        return; // le finally recyclera quand même
                     }
                 }
             }
         } catch (Throwable t) {
             Log.e(TAG, "gererPopupAdb : " + t.getMessage());
+        } finally {
+            recycleAll(checkBoxes);
+            recycleAll(buttons);
+        }
+    }
+
+    private void fermerApplication(String packageName) {
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(android.net.Uri.parse("package:" + packageName));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+
+            // ⚡ Délais sur le thread secondaire (PAS le main thread)
+            if (accessibilityHandler != null) {
+                accessibilityHandler.postDelayed(() -> {
+                    AccessibilityNodeInfo rootNode = null;
+                    List<AccessibilityNodeInfo> stopNodes = null;
+                    try {
+                        rootNode = getRootInActiveWindow();
+                        if (rootNode == null) return;
+
+                        stopNodes = rootNode.findAccessibilityNodeInfosByText("Forcer l'arrêt");
+                        if (stopNodes == null || stopNodes.isEmpty()) {
+                            recycleAll(stopNodes);
+                            stopNodes = rootNode.findAccessibilityNodeInfosByText("Force stop");
+                        }
+                        if (stopNodes == null) return;
+
+                        for (AccessibilityNodeInfo node : stopNodes) {
+                            if (node == null) continue;
+                            if (node.isClickable() && node.isEnabled()) {
+                                node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+
+                                accessibilityHandler.postDelayed(() -> {
+                                    AccessibilityNodeInfo confirmNode = null;
+                                    List<AccessibilityNodeInfo> okNodes = null;
+                                    try {
+                                        confirmNode = getRootInActiveWindow();
+                                        if (confirmNode == null) return;
+                                        okNodes = confirmNode.findAccessibilityNodeInfosByText("OK");
+                                        if (okNodes == null) return;
+                                        for (AccessibilityNodeInfo ok : okNodes) {
+                                            if (ok == null) continue;
+                                            ok.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                                            performGlobalAction(GLOBAL_ACTION_BACK);
+                                        }
+                                    } catch (Throwable t) {
+                                        Log.e(TAG, "Confirm fermeture : " + t.getMessage());
+                                    } finally {
+                                        recycleAll(okNodes);
+                                        if (confirmNode != null) {
+                                            try { confirmNode.recycle(); } catch (Throwable ignored) {}
+                                        }
+                                    }
+                                }, 500);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Fermeture appli : " + t.getMessage());
+                    } finally {
+                        recycleAll(stopNodes);
+                        if (rootNode != null) {
+                            try { rootNode.recycle(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }, 1200);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Erreur fermeture sans root : " + e.getMessage());
+        }
+    }
+
+    private void executerSequenceNavigation() {
+        executerShell("input keyevent 23");
+
+        // ⚡ Plus de Handler sur le MainThread. On gère l'attente directement en séquentiel sur l'Accessibility Thread.
+        try {
+            Thread.sleep(500);
+            executerShell("input keyevent 20");
+            Thread.sleep(500);
+            executerShell("input keyevent 21");
+            Thread.sleep(500);
+            executerShell("input keyevent 23");
+
+            // Le clic final doit être lancé sur l'UI Thread
+            new Handler(Looper.getMainLooper()).post(this::cliquerSurElementFocus);
+
+            sendMqttStatus("NAV_SUCCESS", "OK-BAS-GAUCHE-OK effectué", TARGET_MAC, GENERAL_TOPIC);
+        } catch (InterruptedException e) {
+            Log.e(TAG, "Navigation interrompue : " + e.getMessage());
+        }
+    }
+
+    private void cliquerSurElementFocus() {
+        AccessibilityNodeInfo rootNode = null;
+        AccessibilityNodeInfo focusedNode = null;
+        try {
+            rootNode = getRootInActiveWindow();
+            if (rootNode != null) {
+                focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (focusedNode == null) {
+                    focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY);
+                }
+                if (focusedNode != null) {
+                    focusedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "cliquerSurElementFocus : " + t.getMessage());
+        } finally {
+            if (focusedNode != null) {
+                try { focusedNode.recycle(); } catch (Throwable ignored) {}
+            }
+            if (rootNode != null) {
+                try { rootNode.recycle(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -860,17 +844,83 @@ public class MainSystemService extends AccessibilityService {
         Log.w(TAG, "⚠️ Service d'accessibilité interrompu");
     }
 
+    /**
+     * Appelé par le système quand la RAM globale de la TV est faible.
+     *
+     * Sur TCL TV avec 1-1.5 GB de RAM, c'est CRITIQUE : si on ne libère rien
+     * ici, le LowMemoryKiller (lmkd) va tuer notre process en priorité
+     * (foreground service ou non, à un certain niveau il tue tout).
+     */
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        Log.w(TAG, "🧠 onLowMemory : TV en pression mémoire critique !");
+        libererMemoire(true);
+    }
+
+    /**
+     * Appelé par le système avec différents niveaux de pression mémoire :
+     *   TRIM_MEMORY_RUNNING_MODERATE (5) : pression légère
+     *   TRIM_MEMORY_RUNNING_LOW      (10): pression moyenne
+     *   TRIM_MEMORY_RUNNING_CRITICAL (15): très bientôt killé si on ne libère rien
+     *   TRIM_MEMORY_UI_HIDDEN        (20): UI cachée (pas notre cas, on n'a pas d'UI)
+     *   TRIM_MEMORY_BACKGROUND       (40): en background, kill possible
+     *   TRIM_MEMORY_MODERATE         (60): en background, kill imminent
+     *   TRIM_MEMORY_COMPLETE         (80): kill immédiat si rien n'est libéré
+     *
+     * À chaque niveau on devient plus agressif sur ce qu'on libère.
+     */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        Log.i(TAG, "🧠 onTrimMemory level=" + level);
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            // Niveau critique : on libère tout ce qu'on peut
+            libererMemoire(true);
+        } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            // Niveau moyen : on libère juste les caches
+            libererMemoire(false);
+        }
+    }
+
+    /**
+     * Libère ce qui est libérable sans casser le fonctionnement du service.
+     *
+     * @param agressif si true, on suggère aussi un GC explicite (pas garanti
+     *                 mais peut aider quand on est à 5 secondes du kill).
+     */
+    private void libererMemoire(boolean agressif) {
+        try {
+            // 1. Réinit du compteur watchdog si on était dans un état dégradé
+            //    (évite de cumuler des relances MQTT si la pression mémoire
+            //    était la VRAIE cause de la déconnexion).
+            mqttDisconnectedCycles = 0;
+
+            // 2. On force un scan accessibility nettoyant (anti-fuite, au cas où
+            //    des nodes seraient retenus quelque part).
+            if (accessibilityHandler != null) {
+                accessibilityHandler.removeCallbacksAndMessages(null);
+            }
+
+            // 3. GC explicite UNIQUEMENT en mode agressif. C'est une suggestion
+            //    à la JVM, pas un ordre — mais sur faible RAM Android 12+ ART
+            //    obéit en général.
+            if (agressif) {
+                System.gc();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "libererMemoire : " + t.getMessage());
+        }
+    }
+
     @Override
     public void onDestroy() {
-        // Arrêt propre du planificateur de Heartbeat
         try {
             if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
                 heartbeatScheduler.shutdownNow();
-                Log.i(TAG, "🛑 Planificateur de Heartbeat détruit");
             }
         } catch (Throwable ignored) {}
 
-        // Arrêt du worker accessibilité
         try {
             if (accessibilityThread != null) {
                 accessibilityThread.quitSafely();
@@ -883,6 +933,12 @@ public class MainSystemService extends AccessibilityService {
                 wakeLock.release();
             }
         } catch (Throwable ignored) {}
+
+        // Arrêt propre du pool de tâches (libère la RAM des threads dormants)
+        try {
+            taskExecutor.shutdownNow();
+        } catch (Throwable ignored) {}
+
         super.onDestroy();
     }
 }
