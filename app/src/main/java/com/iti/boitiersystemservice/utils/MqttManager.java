@@ -26,8 +26,8 @@ import java.util.concurrent.Executors;
 public class MqttManager {
     private static final String TAG = "MqttManager";
     private static final String BROKER = "tcp://51.83.40.138:1883";
-    private static final String USERNAME = "ITI";
-    private static final String PASSWORD = "210367@TunisTTTTTTT";
+    private static final String USERNAME = "tvclient";
+    private static final String PASSWORD = "tvclient210367@Tunis";
     private static final String TOPIC_ALL = "maison/android/actions";
 
     private static final long RECONNECT_BASE_MS = 5_000L;     // 5 s
