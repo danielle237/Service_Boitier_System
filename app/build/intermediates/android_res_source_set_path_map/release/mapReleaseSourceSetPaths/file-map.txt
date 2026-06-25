@@ -1,0 +1,7 @@
+com.iti.boitiersystemservice.app-pngs-0 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\build\generated\res\pngs\release
+com.iti.boitiersystemservice.app-updated_navigation_xml-1 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\build\generated\updated_navigation_xml\release
+com.iti.boitiersystemservice.app-packageReleaseResources-2 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\build\intermediates\incremental\release\packageReleaseResources\merged.dir
+com.iti.boitiersystemservice.app-packageReleaseResources-3 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\build\intermediates\incremental\release\packageReleaseResources\stripped.dir
+com.iti.boitiersystemservice.app-release-4 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\build\intermediates\merged_res\release\mergeReleaseResources
+com.iti.boitiersystemservice.app-main-5 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\src\main\res
+com.iti.boitiersystemservice.app-release-6 C:\Users\HP\AndroidStudioProjects\BoitierSystemService\app\src\release\res

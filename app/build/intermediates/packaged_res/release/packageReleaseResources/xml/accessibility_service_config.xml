@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  IMPORTANT : ne JAMAIS remettre typeAllMask ici.
+  Sur Android TV, "typeAllMask" inclut TYPE_VIEW_SCROLLED, TYPE_VIEW_TEXT_CHANGED,
+  TYPE_VIEW_FOCUSED, etc. À chaque event, onAccessibilityEvent est appelé sur le
+  main thread → le boîtier finit toujours par afficher "Application ne répond pas".
+
+  On limite donc aux événements vraiment nécessaires :
+   - typeWindowStateChanged : changement d'écran (popup ADB, Settings, etc.)
+   - typeWindowsChanged     : apparition/disparition d'une fenêtre overlay
+  notificationTimeout passe de 100 ms (trop bas) à 500 ms : Android regroupe
+  les événements rapprochés et appelle moins souvent notre callback.
+
+  packageNames est volontairement laissé vide pour pouvoir détecter le popup
+  ADB qui peut venir de plusieurs packages selon le constructeur de la TV.
+  Le filtrage "rapide" se fait dans le code (par packageName) pour rester
+  réactif sans bloquer le thread principal.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/app_name"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="500" />
+
