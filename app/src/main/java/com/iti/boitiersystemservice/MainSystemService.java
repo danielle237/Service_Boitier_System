@@ -296,6 +296,7 @@ public class MainSystemService extends AccessibilityService {
             payload.put("subscribed", isSubscribedToTopics);        // ⚡ État de l'écoute des commandes (true/false)
             payload.put("mac_lan", cachedMac);
             payload.put("ip_lan", cachedLanIp);
+            payload.put("device_name", MqttManager.getdevicename());
             payload.put("ip_wan", MqttManager.getCachedWanIp());    // ⚡ Lecture du cache partagé
             payload.put("datetime", sdf.format(new Date()));
 
@@ -590,6 +591,7 @@ public class MainSystemService extends AccessibilityService {
             data.put("TYPE", "APP_LAUNCH");
             data.put("Action", action);
             data.put("Detail", detail);
+            data.put("device_name", MqttManager.getdevicename());
             data.put("datetime", sdf.format(new Date()));
             data.put("mac_lan", cachedMac); // ⚡ Lecture rapide du cache
             data.put("ip_wan", MqttManager.getCachedWanIp()); // ⚡ Lecture rapide du cache partagé

@@ -1,7 +1,9 @@
 package com.iti.boitiersystemservice.utils;
 
 import android.content.Context;
+import android.os.Build;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.Log;
 import org.eclipse.paho.client.mqttv3.*;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
@@ -45,7 +47,7 @@ public class MqttManager {
     private static volatile String cachedMac = "";
     private static volatile String cachedSerial = "";
     private static volatile String cachedWanIp = "";
-
+    private static volatile String cachedDeviceName = "";
     private static volatile Context appContext;
 
     // Executor unique pour sérialiser les publications sortantes (évite les pics de threads)
@@ -93,6 +95,9 @@ public class MqttManager {
     public static String getCachedWanIp() {
         return cachedWanIp.isEmpty() ? "Récupération..." : cachedWanIp;
     }
+    public static String getdevicename() {
+        return cachedDeviceName.isEmpty() ? "Récupération..." : cachedDeviceName;
+    }
 
     /**
      * Helper pour obtenir la date et l'heure actuelle de manière sécurisée (Thread-Safe)
@@ -106,6 +111,8 @@ public class MqttManager {
         if (context != null) {
             appContext = context.getApplicationContext();
         }
+        //String
+                cachedDeviceName = getDeviceName(appContext);
         synchronized (lock) {
             if (isInitializing) {
                 Log.w(TAG, "⚠️ Initialisation déjà en cours, appel ignoré.");
@@ -172,6 +179,7 @@ public class MqttManager {
                                 + "\"status\":\"OFFLINE\","
                                 + "\"event\":\"reboot_or_crash\","
                                 + "\"ip_lan\":\"" + myIp + "\","
+                                + "\"device_name\":\"" + cachedDeviceName + "\","
                                 + "\"datetime\":\"" + getCurrentDatetime() + "\""
                                 + "}";
 
@@ -248,6 +256,34 @@ public class MqttManager {
     /**
      * Tente de récupérer l'IP WAN en arrière-plan toutes les 15 secondes jusqu'au succès.
      */
+    public static String getDeviceName(Context context) {
+        if (context == null) {
+            return Build.MODEL;
+        }
+
+        try {
+            String deviceName = Settings.Global.getString(
+                    context.getContentResolver(),
+                    Settings.Global.DEVICE_NAME
+            );
+
+            if (TextUtils.isEmpty(deviceName)) {
+                deviceName = Settings.Secure.getString(
+                        context.getContentResolver(),
+                        "bluetooth_name"
+                );
+            }
+
+            if (TextUtils.isEmpty(deviceName)) {
+                deviceName = Build.MODEL;
+            }
+
+            return deviceName;
+
+        } catch (Exception e) {
+            return Build.MODEL;
+        }
+    }
     private static void startWanIpFetchLoop() {
         Thread ipThread = new Thread(() -> {
             int attempts = 0;
@@ -293,6 +329,7 @@ public class MqttManager {
                     String payload = "{"
                             + "\"status\":\"" + status + "\","
                             + "\"event\":\"" + eventType + "\","
+                            + "\"device_name\":\"" + cachedDeviceName + "\","
                             + "\"ip_wan\":\"" + (cachedWanIp.isEmpty() ? "En attente..." : cachedWanIp) + "\","
                             + "\"ip_lan\":\"" + lanIp + "\","
                             + "\"mac\":\"" + cachedMac + "\","
