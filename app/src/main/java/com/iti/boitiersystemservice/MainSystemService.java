@@ -35,6 +35,70 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+
+
+
+///////////////
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+///
+
+/**
+ * ============================================================================
+ *  GUIDE DE LECTURE DU FICHIER (pour pouvoir modifier seul sans redemander)
+ * ============================================================================
+ *
+ *  Ce service est un AccessibilityService qui tourne en tâche de fond, démarre
+ *  après le boot de la TV (voir BootReceiver), écoute des commandes MQTT et
+ *  déclenche des actions (ouvrir une app, afficher un message, etc.).
+ *
+ *  Plan du fichier (dans l'ordre où les méthodes apparaissent) :
+ *
+ *   1. overlayPermissionGranted()        → vérifie une permission (voir doc juste avant)
+ *   2. afficherPopupOverlayComplet()     → ancien popup (texte + image), coin haut-droite
+ *   3. afficherPopupOverlay()            → ancien popup (texte seul), bas-centré
+ *   4. afficherMessageAdmin()            → ⭐ LA MÉTHODE À MODIFIER pour SHOW_MESSAGE
+ *                                          (position, couleurs, taille, durée, photo)
+ *   5. onServiceConnected()              → tout ce qui démarre à l'allumage du service
+ *   6. startHeartbeatChain() / sendHeartbeat() / checkMqttWatchdog()
+ *                                        → surveillance MQTT (statut "en vie" envoyé
+ *                                          périodiquement, relance auto si déconnecté)
+ *   7. traiterCommandeMqtt()             → ⭐ LE "ROUTEUR" : reçoit le texte/JSON MQTT
+ *                                          et décide quelle méthode appeler. C'est ICI
+ *                                          qu'il faut ajouter un `if` ou un `case` pour
+ *                                          créer une NOUVELLE commande.
+ *   8. ouvrirApplication() / executerShell() / getPidOf() / ...
+ *                                        → utilitaires (lancer une app, exécuter une
+ *                                          commande shell, lire une info système)
+ *   9. onAccessibilityEvent() / scanForAdbPopup() / gererPopupAdb()
+ *                                        → détecte et accepte automatiquement le popup
+ *                                          "Autoriser le débogage USB" au démarrage
+ *  10. onLowMemory() / onTrimMemory() / libererMemoire()
+ *                                        → libère de la mémoire quand Android TV le
+ *                                          demande (évite d'être tué par le système)
+ *
+ *  📌 Pour ajouter une NOUVELLE commande MQTT (ex: "HIDE_MESSAGE", "SET_VOLUME"...) :
+ *     1. Écris une méthode privée qui fait l'action (comme afficherMessageAdmin()).
+ *     2. Va dans traiterCommandeMqtt() et ajoute un bloc `if` (pour du JSON avec un
+ *        champ "action") ou un `case` dans le `switch` (pour un mot-clé simple).
+ *     3. Appelle ta nouvelle méthode depuis ce bloc.
+ *
+ *  📌 Pour changer l'apparence du message SHOW_MESSAGE (couleur, position, taille,
+ *     durée par défaut) : tout se passe dans afficherMessageAdmin() plus bas, chaque
+ *     ligne modifiable est marquée d'un commentaire "👉".
+ * ============================================================================
+ */
 public class MainSystemService extends AccessibilityService {
     private static final String TAG = "BOITIER_SERVICE";
     private static final String GENERAL_TOPIC = "maison/android/actions";
@@ -85,6 +149,552 @@ public class MainSystemService extends AccessibilityService {
                     new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
             );
 
+
+    ////////////popup
+
+    /**
+     * SYSTEM_ALERT_WINDOW est une permission "spéciale" depuis Android 6.0 :
+     * la déclarer dans le manifest ne suffit PAS, il faut aussi qu'elle soit
+     * accordée (Settings.canDrawOverlays). Sans Activity dans l'app pour
+     * lancer l'écran ACTION_MANAGE_OVERLAY_PERMISSION, l'accord doit se faire
+     * une fois via ADB :
+     *   adb shell appops set com.iti.boitiersystemservice SYSTEM_ALERT_WINDOW allow
+     * Sans ça, windowManager.addView() lève une SecurityException qui était
+     * jusqu'ici avalée silencieusement par le catch(Throwable) → le popup ne
+     * s'affichait jamais, sans aucun symptôme visible.
+     *
+     * Depuis API 26, on préfère TYPE_ACCESSIBILITY_OVERLAY : ce type de fenêtre
+     * est accordé nativement à tout AccessibilityService lié (BIND_ACCESSIBILITY_SERVICE),
+     * donc cette vérification n'est plus utile que pour le repli TYPE_PHONE (API < 26).
+     */
+    private boolean overlayPermissionGranted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            return android.provider.Settings.canDrawOverlays(this);
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur vérification permission overlay : " + t.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 🖋️ Mise en forme "par caractère" façon éditeur de texte : accepte un peu de
+     * HTML dans le titre/message pour souligner, mettre en gras/italique, changer
+     * la couleur OU LA TAILLE d'un seul mot au lieu de tout le texte. Balises
+     * supportées :
+     *   <b>gras</b>  <i>italique</i>  <u>souligné</u>  <font color="#FFD700">coloré</font>
+     *   <span style="font-size:22px">plus grand</span>   <br> pour un saut de ligne
+     *
+     * Exemple dans le JSON SHOW_MESSAGE :
+     *   "message": "Ahmed est <u>attendu</u>. <span style=\"font-size:24px\">Urgent</span> !"
+     *
+     * ⚠️ Pourquoi un traitement à part pour la taille : Html.fromHtml() (le
+     * parseur HTML léger d'Android) sait lire <b>/<i>/<u>/<font color> nativement,
+     * mais IGNORE totalement le "font-size" en CSS inline — il n'existe aucune
+     * balise standard qu'il comprenne pour une taille de police arbitraire. On
+     * repère donc nous-mêmes les <span style="font-size:...px"> avec une regex
+     * AVANT d'appeler Html.fromHtml, on convertit chaque morceau en HTML "normal"
+     * séparément, puis on colle un AbsoluteSizeSpan par-dessus à la bonne position.
+     *
+     * Si le texte ne contient aucune balise, il s'affiche normalement (aucun effet de bord).
+     * En cas de HTML mal formé, on affiche le texte brut plutôt que de planter.
+     */
+    private CharSequence formaterTexteRiche(String texte) {
+        if (texte == null) return "";
+        try {
+            android.text.SpannableStringBuilder builder = new android.text.SpannableStringBuilder();
+            java.util.regex.Pattern sizePattern = java.util.regex.Pattern.compile(
+                    "<span[^>]*style=\"[^\"]*font-size\\s*:\\s*(\\d+(?:\\.\\d+)?)px[^\"]*\"[^>]*>(.*?)</span>",
+                    java.util.regex.Pattern.DOTALL | java.util.regex.Pattern.CASE_INSENSITIVE);
+            java.util.regex.Matcher matcher = sizePattern.matcher(texte);
+
+            float density = getResources().getDisplayMetrics().density;
+            int lastEnd = 0;
+            while (matcher.find()) {
+                // Texte normal AVANT ce segment à taille spéciale : traité par Html.fromHtml
+                if (matcher.start() > lastEnd) {
+                    String before = texte.substring(lastEnd, matcher.start());
+                    builder.append(android.text.Html.fromHtml(before, android.text.Html.FROM_HTML_MODE_LEGACY));
+                }
+
+                // 👉 la valeur "px" venant de l'éditeur web est traitée comme du "sp"
+                // (même unité que text_size), pas du vrai pixel — pour rester cohérent
+                // avec le reste du réglage de taille de l'app.
+                float sizeSp = Float.parseFloat(matcher.group(1));
+                int sizePx = (int) (sizeSp * density);
+                String innerHtml = matcher.group(2);
+
+                int spanStart = builder.length();
+                builder.append(android.text.Html.fromHtml(innerHtml, android.text.Html.FROM_HTML_MODE_LEGACY));
+                int spanEnd = builder.length();
+                if (spanEnd > spanStart) {
+                    builder.setSpan(new android.text.style.AbsoluteSizeSpan(sizePx),
+                            spanStart, spanEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                lastEnd = matcher.end();
+            }
+            // Reste du texte après le dernier segment à taille spéciale (ou tout le
+            // texte si aucun <span style="font-size:..."> n'a été trouvé).
+            if (lastEnd < texte.length()) {
+                builder.append(android.text.Html.fromHtml(texte.substring(lastEnd), android.text.Html.FROM_HTML_MODE_LEGACY));
+            }
+            return builder;
+        } catch (Throwable t) {
+            Log.w(TAG, "HTML invalide dans le message, affichage brut : " + t.getMessage());
+            return texte;
+        }
+    }
+
+    private void afficherPopupOverlayComplet(String message, String imageUrl) {
+        taskExecutor.execute(() -> {
+            Bitmap bitmap = null;
+            if (imageUrl != null && !imageUrl.trim().isEmpty()) {
+                try {
+                    URL url = new URL(imageUrl);
+                    HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+                    connection.setDoInput(true);
+                    connection.setConnectTimeout(5000);
+                    connection.setReadTimeout(5000);
+                    connection.connect();
+                    InputStream input = connection.getInputStream();
+                    bitmap = BitmapFactory.decodeStream(input);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Erreur chargement image popup : " + t.getMessage());
+                }
+            }
+
+            final Bitmap finalBitmap = bitmap;
+
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    WindowManager windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                    if (windowManager == null) return;
+
+                    // 1. Conteneur principal
+                    LinearLayout container = new LinearLayout(this);
+                    container.setOrientation(LinearLayout.VERTICAL);
+                    container.setGravity(Gravity.CENTER);
+                    container.setPadding(35, 25, 35, 25);
+
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(Color.parseColor("#E61E1E1E")); // Fond sombre semi-transparent
+                    bg.setCornerRadius(20f);
+                    container.setBackground(bg);
+
+                    // 2. Image optionnelle
+                    if (finalBitmap != null) {
+                        ImageView imageView = new ImageView(this);
+                        int imageSizePx = (int) (180 * getResources().getDisplayMetrics().density);
+                        LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(imageSizePx, imageSizePx);
+                        imgParams.setMargins(0, 0, 0, 15);
+                        imageView.setLayoutParams(imgParams);
+                        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        imageView.setImageBitmap(finalBitmap);
+                        container.addView(imageView);
+                    }
+
+                    // 3. Texte (largeur plafonnée pour forcer le retour à la ligne au lieu
+                    // de s'étaler hors écran sur les messages longs)
+                    TextView textView = new TextView(this);
+                    textView.setText(message);
+                    textView.setTextColor(Color.WHITE);
+                    textView.setTextSize(16f);
+                    textView.setGravity(Gravity.CENTER);
+                    textView.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.8f));
+                    container.addView(textView);
+
+                    // 4. TYPES & FLAGS CORRIGÉS POUR ACCESSIBILITY SERVICE (CRITIQUE)
+                    int layoutFlag;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        // ⚡ UTILISER TYPE_ACCESSIBILITY_OVERLAY (Permis nativement pour AccessibilityService)
+                        layoutFlag = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+                    } else {
+                        layoutFlag = WindowManager.LayoutParams.TYPE_PHONE;
+                    }
+
+                    WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            layoutFlag,
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT
+                    );
+
+                    params.gravity = Gravity.TOP | Gravity.END;
+                    params.x = 50;
+                    params.y = 50;
+
+                    // 5. Injection dans le WindowManager
+                    windowManager.addView(container, params);
+                    Log.i(TAG, "📺 Overlay (Texte + Image) affiché avec succès !");
+
+                    // 6. Retrait automatique après 20s
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        try {
+                            if (container.isAttachedToWindow()) {
+                                windowManager.removeView(container);
+                                Log.i(TAG, "🗑️ Overlay retiré après 20s");
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "Erreur suppression overlay : " + t.getMessage());
+                        }
+                    }, 20_000L);
+
+                } catch (Throwable t) {
+                    Log.e(TAG, "💥 Erreur crash WindowManager : " + t.getMessage(), t);
+                }
+            });
+        });
+    }
+    ///////////////
+    private void afficherPopupOverlay(String message) {
+        // TYPE_ACCESSIBILITY_OVERLAY (API 26+) est autorisé nativement pour un
+        // AccessibilityService lié, sans besoin de SYSTEM_ALERT_WINDOW. Ce n'est
+        // que le repli TYPE_PHONE (pré-O) qui a encore besoin de la permission.
+        boolean useAccessibilityOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
+        if (!useAccessibilityOverlay && !overlayPermissionGranted()) {
+            Log.e(TAG, "🚫 Popup annulé : permission SYSTEM_ALERT_WINDOW non accordée (voir adb appops)");
+            sendMqttStatus("OVERLAY_PERMISSION_MISSING", "Overlay bloqué : permission SYSTEM_ALERT_WINDOW manquante", TARGET_MAC, GENERAL_TOPIC);
+            return;
+        }
+        // L'instanciation et la manipulation des vues DOIVENT se faire sur le Main Looper
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                WindowManager windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                if (windowManager == null) return;
+
+                // 1. Création de la vue (TextView stylisé)
+                TextView popupView = new TextView(this);
+                popupView.setText(message);
+                popupView.setTextColor(Color.WHITE);
+                popupView.setTextSize(18f);
+                popupView.setPadding(40, 25, 40, 25);
+                popupView.setBackgroundColor(Color.parseColor("#CC000000")); // Noir semi-transparent
+                popupView.setGravity(Gravity.CENTER);
+                popupView.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.8f));
+
+                // 2. Configuration des paramètres de fenêtre Overlay
+                int layoutFlag = useAccessibilityOverlay
+                        ? WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                        : WindowManager.LayoutParams.TYPE_PHONE;
+
+                WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        layoutFlag,
+                        // NOT_FOCUSABLE permet de laisser passer les clics vers le fond
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT
+                );
+
+                // Positionnement (milieu bas du bureau/écran)
+                params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                params.y = 100; // Marge depuis le bas
+
+                // 3. Affichage sur l'écran
+                windowManager.addView(popupView, params);
+                Log.i(TAG, "📺 Popup Overlay affiché : " + message);
+
+                // 4. Programmation de la fermeture automatique après 20 secondes (20 000 ms)
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    try {
+                        if (popupView.isAttachedToWindow()) {
+                            windowManager.removeView(popupView);
+                            Log.i(TAG, "🗑️ Popup Overlay retiré après 20s");
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Erreur suppression popup : " + t.getMessage());
+                    }
+                }, 20_000L);
+
+            } catch (Throwable t) {
+                Log.e(TAG, "Erreur lors de l'affichage du popup Overlay : " + t.getMessage());
+            }
+        });
+    }
+
+
+
+    ///////////////
+    /**
+     * 📺 Réveille l'écran/la TV si elle est en veille (comme quand on lance une app
+     * telle que YouTube : ça réveille l'écran automatiquement via startActivity()).
+     * Ici on n'ouvre pas d'Activity, donc on doit le faire nous-même :
+     *  1) un WakeLock "écran" temporaire (méthode dépréciée mais toujours fonctionnelle,
+     *     c'est la façon la plus fiable de forcer l'allumage depuis un Service) ;
+     *  2) en filet de sécurité, la même commande shell "input keyevent" que celle
+     *     utilisée par la commande MQTT "K:" (KEYCODE_WAKEUP = 224).
+     * Peut être appelée seule (ex: nouvelle commande MQTT "WAKE_TV") ou avant
+     * d'afficher un message pour être sûr qu'il soit vu.
+     */
+    @SuppressWarnings("deprecation")
+    private void reveillerEcran() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                PowerManager.WakeLock screenWakeLock = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                                | PowerManager.ON_AFTER_RELEASE,
+                        "Boitier::ScreenWakeTag");
+                screenWakeLock.acquire(3000); // 👉 se relâche tout seul après 3s (anti-fuite mémoire)
+                Log.i(TAG, "💡 Écran réveillé (WakeLock)");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur réveil écran (wakelock) : " + t.getMessage());
+        }
+        // Filet de sécurité complémentaire : simule la touche WAKEUP (224), au cas où
+        // le WakeLock seul ne suffirait pas sur ce boîtier.
+        executerShell("input keyevent 224");
+    }
+
+    /**
+     * 🔊 Monte/baisse/coupe le volume du flux média (STREAM_MUSIC), utilisé par
+     * VOL_UP / VOL_DOWN / MUTE. Contrairement à "input keyevent", AudioManager
+     * ne demande AUCUNE permission spéciale : ça marche depuis une app normale.
+     * direction attendue : AudioManager.ADJUST_RAISE / ADJUST_LOWER / ADJUST_TOGGLE_MUTE
+     */
+    private void ajusterVolume(int direction) {
+        try {
+            android.media.AudioManager am = (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, direction, android.media.AudioManager.FLAG_SHOW_UI);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur réglage volume : " + t.getMessage());
+        }
+    }
+
+    /**
+     * ▶️ Envoie une touche média (play/pause, next, etc.) à l'application qui gère
+     * la lecture en cours, via AudioManager.dispatchMediaKeyEvent. Comme ajusterVolume(),
+     * ça ne nécessite aucune permission spéciale — contrairement à "input keyevent".
+     */
+    private void envoyerToucheMedia(int keyCode) {
+        try {
+            android.media.AudioManager am = (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                long now = android.os.SystemClock.uptimeMillis();
+                am.dispatchMediaKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0));
+                am.dispatchMediaKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur touche média : " + t.getMessage());
+        }
+    }
+
+    /**
+     * ⭐ Commande MQTT SHOW_MESSAGE — prototype demandé par l'administration.
+     * Affiche un rectangle avec photo (optionnelle) + titre + texte, sans lancer
+     * d'Activity, pendant `durationSeconds`, puis le retire tout seul.
+     *
+     * Appelée depuis traiterCommandeMqtt() quand le JSON reçu contient
+     * "action":"SHOW_MESSAGE". Exemple de message MQTT attendu :
+     *   {
+     *     "action": "SHOW_MESSAGE",
+     *     "title": "Administration",
+     *     "message": "Texte à afficher",
+     *     "duration": 10,
+     *     "image_url": "http://.../photo.jpg"   (optionnel)
+     *     "text_color": "#FFD700"               (optionnel, défaut blanc)
+     *     "text_size": 18                       (optionnel, en sp, défaut 16)
+     *     "font": "serif"                       (optionnel, défaut "sans-serif")
+     *   }
+     * Valeurs possibles pour "font" : "sans-serif", "serif", "monospace",
+     * "sans-serif-condensed", "sans-serif-light", "sans-serif-black", "cursive", "casual".
+     *
+     * @param title           texte en gras affiché au-dessus du message (peut être vide)
+     * @param message         le texte principal
+     * @param durationSeconds combien de temps la fenêtre reste affichée avant de disparaître
+     * @param imageUrl        URL http(s) d'une image à afficher au-dessus du texte (ou null)
+     * @param textColorHex    couleur du texte au format "#RRGGBB" ou "#AARRGGBB" (ou null → blanc)
+     * @param textSizeSp      taille du texte du message en sp (le titre est automatiquement +2)
+     * @param fontFamily      nom de police système (ou null → "sans-serif")
+     */
+    private void afficherMessageAdmin(String title, String message, int durationSeconds, String imageUrl,
+                                       String textColorHex, float textSizeSp, String fontFamily) {
+        // Voir afficherPopupOverlay() : TYPE_ACCESSIBILITY_OVERLAY ne nécessite pas
+        // SYSTEM_ALERT_WINDOW pour un AccessibilityService (API 26+).
+        boolean useAccessibilityOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
+        if (!useAccessibilityOverlay && !overlayPermissionGranted()) {
+            Log.e(TAG, "🚫 SHOW_MESSAGE annulé : permission SYSTEM_ALERT_WINDOW non accordée (voir adb appops)");
+            sendMqttStatus("OVERLAY_PERMISSION_MISSING", "Overlay bloqué : permission SYSTEM_ALERT_WINDOW manquante", TARGET_MAC, GENERAL_TOPIC);
+            return;
+        }
+
+        // 📺 Contrairement à startActivity() (utilisé par ouvrirApplication), ajouter une
+        // fenêtre overlay via WindowManager NE réveille PAS l'écran tout seul si la TV est
+        // en veille — le message resterait donc invisible. On réveille l'écran d'abord.
+        reveillerEcran();
+
+        // Le téléchargement de la photo (ex: photo de l'enfant) se fait en arrière-plan
+        taskExecutor.execute(() -> {
+            Bitmap bitmap = null;
+            if (imageUrl != null && !imageUrl.trim().isEmpty()) {
+                try {
+                    URL url = new URL(imageUrl);
+                    HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+                    connection.setDoInput(true);
+                    connection.setConnectTimeout(5000);
+                    connection.setReadTimeout(5000);
+                    connection.connect();
+                    InputStream input = connection.getInputStream();
+                    bitmap = BitmapFactory.decodeStream(input);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Erreur chargement image SHOW_MESSAGE : " + t.getMessage());
+                }
+            }
+            final Bitmap finalBitmap = bitmap;
+
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    WindowManager windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                    if (windowManager == null) return;
+
+                    LinearLayout container = new LinearLayout(this);
+                    container.setOrientation(LinearLayout.VERTICAL);       // 👉 HORIZONTAL si tu veux photo à côté du texte au lieu d'au-dessus
+                    container.setGravity(Gravity.CENTER);
+                    container.setPadding(40, 30, 40, 30);                  // 👉 espace intérieur (gauche, haut, droite, bas) en pixels
+
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(Color.parseColor("#E61E1E1E"));            // 👉 COULEUR DE FOND : format #AARRGGBB (AA=opacité, RR/GG/BB=couleur)
+                    bg.setCornerRadius(20f);                               // 👉 arrondi des coins (0 = coins carrés)
+                    container.setBackground(bg);
+
+                    // Fenêtre dynamique CALCULÉE SUR LE NOMBRE DE CARACTÈRES du message :
+                    // plus fiable ici que WRAP_CONTENT (qui, avec ce type de fenêtre
+                    // système + AccessibilityService, donnait des résultats imprévisibles
+                    // sur certains appareils — boîte figée à la taille de la photo).
+                    int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+                    float density = getResources().getDisplayMetrics().density;
+                    int maxWidthPx = (int) (screenWidthPx * 0.8f);         // 👉 largeur MAX (80% de l'écran) — jamais dépassée même pour un texte très long
+                    int minWidthPx = (int) (160 * density);                // 👉 largeur MIN — évite une boîte ridiculement étroite pour "OK" par ex.
+
+                    // 👉 avgCharWidthPx : largeur moyenne d'un caractère à 16sp, mise à
+                    // l'échelle si text_size est différent (sinon la largeur estimée serait
+                    // fausse pour une police plus grande/petite). Augmente 9.5f si le texte
+                    // déborde encore, réduis-la si la boîte est trop large pour peu de texte.
+                    float effectiveTextSize = textSizeSp > 0 ? textSizeSp : 16f;
+                    float avgCharWidthPx = 9.5f * density * (effectiveTextSize / 16f);
+                    int horizontalPaddingPx = 40 + 40;                     // les 40+40 du container.setPadding(...) plus bas
+
+                    // Couleur du texte : "#RRGGBB"/"#AARRGGBB" fourni via le JSON, ou blanc
+                    // par défaut si absent/invalide (ex: chaîne mal formée).
+                    int textColor;
+                    try {
+                        textColor = (textColorHex != null && !textColorHex.trim().isEmpty())
+                                ? Color.parseColor(textColorHex.trim())
+                                : Color.WHITE;
+                    } catch (IllegalArgumentException e) {
+                        Log.w(TAG, "text_color invalide (" + textColorHex + "), utilisation du blanc par défaut");
+                        textColor = Color.WHITE;
+                    }
+
+                    // Police : accepte les noms système standards ("sans-serif", "serif",
+                    // "monospace", "sans-serif-condensed", etc.). Si le nom est inconnu,
+                    // Typeface.create() retombe automatiquement sur la police par défaut.
+                    String fontName = (fontFamily != null && !fontFamily.trim().isEmpty())
+                            ? fontFamily.trim() : "sans-serif";
+                    android.graphics.Typeface baseTypeface = android.graphics.Typeface.create(fontName, android.graphics.Typeface.NORMAL);
+                    android.graphics.Typeface boldTypeface = android.graphics.Typeface.create(fontName, android.graphics.Typeface.BOLD);
+
+                    // On se base sur la ligne la plus longue entre le titre et le message
+                    // pour estimer la largeur nécessaire (nombre de caractères x largeur
+                    // moyenne d'un caractère), puis on la plafonne entre minWidthPx et maxWidthPx.
+                    // ⚠️ On retire d'abord les balises HTML (<b>, <u>, ...) du comptage, sinon
+                    // elles gonfleraient artificiellement l'estimation (elles ne s'affichent pas).
+                    String titleSansBalises = title != null ? title.replaceAll("<[^>]*>", "") : "";
+                    String messageSansBalises = message != null ? message.replaceAll("<[^>]*>", "") : "";
+                    String longestText = (titleSansBalises.length() > messageSansBalises.length()) ? titleSansBalises : messageSansBalises;
+                    int estimatedTextWidthPx = (int) (longestText.length() * avgCharWidthPx) + horizontalPaddingPx;
+                    int windowWidthPx = Math.max(minWidthPx, Math.min(maxWidthPx, estimatedTextWidthPx));
+
+                    if (finalBitmap != null) {
+                        ImageView imageView = new ImageView(this);
+                        int imageSizePx = (int) (140 * density); // 👉 140 = taille de la photo en dp (agrandis/réduis ce chiffre)
+                        LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(imageSizePx, imageSizePx);
+                        imgParams.setMargins(0, 0, 0, 12);                 // 👉 marge sous la photo (avant le texte)
+                        imageView.setLayoutParams(imgParams);
+                        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER); // FIT_CENTER = garde les proportions ; CENTER_CROP = remplit le carré en rognant
+                        imageView.setImageBitmap(finalBitmap);
+                        container.addView(imageView);
+                    }
+
+                    if (title != null && !title.trim().isEmpty()) {
+                        TextView titleView = new TextView(this);
+                        titleView.setText(formaterTexteRiche(title));      // 👉 accepte <b>/<i>/<u>/<font color="..."> pour styler un mot précis
+                        titleView.setTextColor(textColor);                 // 👉 couleur venant du JSON ("text_color"), blanc par défaut
+                        titleView.setTextSize(effectiveTextSize + 2f);     // titre légèrement plus grand que le message
+                        titleView.setTypeface(boldTypeface);               // police venant du JSON ("font"), en gras pour le titre
+                        titleView.setGravity(Gravity.CENTER);
+                        titleView.setPadding(0, 0, 0, 10);
+                        titleView.setMaxWidth(windowWidthPx);
+                        container.addView(titleView);
+                    }
+
+                    TextView messageView = new TextView(this);
+                    messageView.setText(formaterTexteRiche(message));      // 👉 accepte <b>/<i>/<u>/<font color="..."> pour styler un mot précis
+                    messageView.setTextColor(textColor);                   // 👉 couleur venant du JSON ("text_color"), blanc par défaut
+                    messageView.setTextSize(effectiveTextSize);            // 👉 taille venant du JSON ("text_size"), 16sp par défaut
+                    messageView.setTypeface(baseTypeface);                 // 👉 police venant du JSON ("font"), "sans-serif" par défaut
+                    messageView.setGravity(Gravity.CENTER);
+                    messageView.setMaxWidth(windowWidthPx);               // même largeur que la fenêtre (calculée sur le nombre de caractères)
+                    messageView.setMaxLines(10);                          // 👉 nombre de lignes max avant "..." (augmente si tes messages sont très longs)
+                    messageView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    container.addView(messageView);
+
+                    int layoutFlag = useAccessibilityOverlay
+                            ? WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                            : WindowManager.LayoutParams.TYPE_PHONE;
+
+                    // La fenêtre a maintenant une largeur FIXE calculée sur le nombre de
+                    // caractères (windowWidthPx) au lieu de WRAP_CONTENT : un message court
+                    // donne une petite boîte, un message long l'élargit jusqu'à maxWidthPx.
+                    WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                            windowWidthPx,                              // 👉 largeur = f(nombre de caractères), voir le calcul plus haut
+                            WindowManager.LayoutParams.WRAP_CONTENT,    // la hauteur, elle, suit le contenu normalement
+                            layoutFlag,
+                            // NOT_FOCUSABLE + NOT_TOUCHABLE : le cast/la vidéo en cours ne sont jamais interrompus
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT
+                    );
+                    // 👉 POSITION À L'ÉCRAN : combine Gravity.TOP/BOTTOM/CENTER_VERTICAL avec
+                    // Gravity.LEFT/RIGHT/CENTER_HORIZONTAL (ex: Gravity.TOP | Gravity.END = coin haut-droite)
+                    params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                    params.y = 80; // 👉 marge depuis le bord (bas ici) en pixels — augmente pour l'éloigner du bord
+
+                    windowManager.addView(container, params);
+                    Log.i(TAG, "📢 SHOW_MESSAGE affiché : " + title + " / " + message);
+
+                    long durationMs = Math.max(1, durationSeconds) * 1000L;
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        try {
+                            if (container.isAttachedToWindow()) {
+                                windowManager.removeView(container);
+                                Log.i(TAG, "🗑️ SHOW_MESSAGE retiré après " + durationSeconds + "s");
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "Erreur suppression SHOW_MESSAGE : " + t.getMessage());
+                        }
+                    }, durationMs);
+
+                } catch (Throwable t) {
+                    Log.e(TAG, "Erreur affichage SHOW_MESSAGE : " + t.getMessage());
+                }
+            });
+        });
+    }
+
+    /// /////////
+
     private void startServiceInForeground() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -129,6 +739,17 @@ public class MainSystemService extends AccessibilityService {
 
         installGlobalCrashHandler();
         startServiceInForeground();
+
+        // Diagnostic overlay : sur API 26+ les popups utilisent TYPE_ACCESSIBILITY_OVERLAY
+        // (pas besoin de SYSTEM_ALERT_WINDOW). Sur API < 26 seulement, la permission
+        // classique doit être accordée une fois via :
+        //   adb shell appops set com.iti.boitiersystemservice SYSTEM_ALERT_WINDOW allow
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Log.i(TAG, "✅ Overlay via TYPE_ACCESSIBILITY_OVERLAY (aucune permission spéciale requise)");
+        } else {
+            boolean overlayOk = overlayPermissionGranted();
+            Log.i(TAG, (overlayOk ? "✅" : "🚫") + " Permission SYSTEM_ALERT_WINDOW accordée : " + overlayOk);
+        }
 
         // Bloquer la mise en veille de la TV
         try {
@@ -306,6 +927,27 @@ public class MainSystemService extends AccessibilityService {
         }
     }
 
+    /**
+     * ⭐ ROUTEUR DE COMMANDES : appelé à chaque message MQTT reçu (voir
+     * MqttManager.setListener(...) dans onServiceConnected()). C'est ici qu'on
+     * décide quelle action lancer selon le contenu du message.
+     *
+     * Deux styles de commandes coexistent dans ce fichier :
+     *  - JSON avec un champ "action"  → ex: {"action":"SHOW_MESSAGE", ...}
+     *    (voir le bloc `if (commande.startsWith("{"))` juste en dessous)
+     *  - mot-clé texte simple          → ex: "STATUS", "YOUTUBE", "PID:com.xxx"
+     *    (voir les `if (cmdUpper.startsWith(...))` et le `switch (cmdUpper)` plus bas)
+     *
+     * 📌 Pour ajouter une commande JSON (recommandé, plus lisible) :
+     *   if ("MA_COMMANDE".equalsIgnoreCase(action)) {
+     *       // récupère tes champs : json.optString("champ", "valeur_par_defaut")
+     *       maMethode(...);
+     *       return;
+     *   }
+     *
+     * 📌 Pour ajouter une commande mot-clé simple, ajoute un `case` dans le
+     * `switch (cmdUpper)` plus bas (ex: case "MA_COMMANDE": maMethode(); break;).
+     */
     private void traiterCommandeMqtt(String commande, String topic) {
         if (commande == null) return;
         try {
@@ -324,8 +966,83 @@ public class MainSystemService extends AccessibilityService {
                 return;
             }
 
+            /*if (cmdUpper.startsWith("POPUP:")) {
+                String msg = commande.substring(6).trim();
+                afficherPopupOverlay(msg);
+                sendMqttStatus("POPUP", "Popup affiché : " + msg, TARGET_MAC, topic);
+                return;
+            }*/
+            // Si le message MQTT commence par "{", on tente de le lire comme du JSON
+            // (sinon on continue plus bas avec les commandes mot-clé simples).
+            if (commande.startsWith("{")) {
+                try {
+                    JSONObject json = new JSONObject(commande);
+                    String action = json.optString("action", "");
+
+                    if ("SHOW_MESSAGE".equalsIgnoreCase(action)) {
+                        // optString("champ", "valeur si absent du JSON") : jamais de crash
+                        // si le serveur oublie un champ, on utilise juste une valeur par défaut.
+                        String title = json.optString("title", "Administration");
+                        String message = json.optString("message", "");
+                        int duration = json.optInt("duration", 10);
+                        // "image_url" optionnel : ex. photo de l'enfant à afficher avec le message
+                        String imgUrl = json.optString("image_url", null);
+                        // 👉 Personnalisation optionnelle de l'apparence du texte, tout via MQTT :
+                        String textColor = json.optString("text_color", null);   // ex: "#FFD700"
+                        float textSize = (float) json.optDouble("text_size", 16.0); // en sp
+                        String font = json.optString("font", null);              // ex: "serif", "monospace"
+                        afficherMessageAdmin(title, message, duration, imgUrl, textColor, textSize, font);
+                        // On prévient immédiatement le serveur qu'on a traité l'ordre (ne prouve
+                        // pas que la fenêtre est déjà visible à l'écran, juste que l'ordre est lancé).
+                        sendMqttStatus("SHOW_MESSAGE", "Message affiché (" + duration + "s) : " + message, TARGET_MAC, topic);
+                        return;
+                    }
+
+                    if (commande.contains("popup")) {
+                        String text = json.optString("text", "");
+                        String imgUrl = json.optString("image_url", null);
+
+                        afficherPopupOverlayComplet(text, imgUrl);
+                        sendMqttStatus("POPUP", "Popup JSON affiché", TARGET_MAC, topic);
+                        return;
+                    }
+
+                    // ⚠️ DANGER : exécute N'IMPORTE QUELLE commande shell envoyée dans "cmd".
+                    // C'est un accès total au boîtier pour quiconque peut publier sur ce topic
+                    // MQTT — protège le broker (TLS + ACL par topic), ne laisse pas traîner les
+                    // identifiants MQTT en clair dans des scripts/messages partagés.
+                    // Exemple : {"action":"SHELL","cmd":"input keyevent 3"}
+                    if ("SHELL".equalsIgnoreCase(action)) {
+                        String shellCmd = json.optString("cmd", "");
+                        if (!shellCmd.trim().isEmpty()) {
+                            executerShell(shellCmd.trim());
+                            sendMqttStatus("SHELL", "Commande shell exécutée : " + shellCmd, TARGET_MAC, topic);
+                        } else {
+                            Log.w(TAG, "SHELL reçu sans champ 'cmd'");
+                        }
+                        return;
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "JSON invalide : " + e.getMessage());
+                }
+            }
+
             if (cmdUpper.startsWith("OPEN:")) {
                 ouvrirApplication(commande.substring(5).trim(), topic);
+                return;
+            }
+
+            // ⚡ Fermeture générique d'une application par son package, ex : "CLOSE:com.google.android.youtube.tv"
+            // Utilise "am force-stop" (rapide, marche pour la plupart des apps).
+            // Si l'app ignore force-stop (rare), on peut se rabattre sur fermerApplication() comme pour FSTB.
+            if (cmdUpper.startsWith("CLOSE:")) {
+                String pkgToClose = commande.substring(6).trim();
+                if (!pkgToClose.isEmpty()) {
+                    executerShell("am force-stop " + pkgToClose);
+                    sendMqttStatus("APP_CLOSED", "Application fermée : " + pkgToClose, TARGET_MAC, topic);
+                } else {
+                    Log.e(TAG, "CLOSE: package manquant");
+                }
                 return;
             }
 
@@ -407,6 +1124,95 @@ public class MainSystemService extends AccessibilityService {
                 case "STATUS":
                     sendMqttStatus("Update", "Refresh manuel", TARGET_MAC, topic);
                     break;
+                case "WAKE_TV":
+                    // 👉 commande de test isolée pour reveillerEcran() (voir plus haut),
+                    // sans afficher de message — utile pour vérifier que ça marche seul.
+                    reveillerEcran();
+                    sendMqttStatus("WAKE_TV", "Réveil écran demandé", TARGET_MAC, topic);
+                    break;
+                // ================================================================
+                // 🎮 TOUCHES NOMMÉES — équivalents pratiques de "K:<code>" pour ne
+                // pas avoir à retenir les numéros. Toutes suivent le même modèle :
+                //   case "NOM": executerShell("input keyevent CODE"); sendMqttStatus(...); break;
+                //
+                // 📌 Pour ajouter une touche qui n'est pas dans la liste, cherche son
+                // "KEYCODE_..." sur https://developer.android.com/reference/android/view/KeyEvent
+                // (le numéro est indiqué dans la doc de la constante), puis copie un des
+                // blocs ci-dessous en changeant le nom du case et le numéro.
+                //
+                // Quelques codes courants pour référence rapide :
+                //   3=HOME  4=BACK  19=UP  20=DOWN  21=LEFT  22=RIGHT  23=OK/CENTER
+                //   24=VOL+  25=VOL-  26=POWER  82=MENU  85=PLAY/PAUSE  164=MUTE
+                //   164=MUTE  187=RECENTS (multitâche)  223=SLEEP  224=WAKEUP
+                // ================================================================
+                // ⚠️ IMPORTANT : "input keyevent" via Runtime.exec() ne fonctionne PAS
+                // depuis une app normale (non-système, non-root) : ça demande la permission
+                // système INJECT_EVENTS, réservée à ADB shell / apps système. La commande
+                // s'exécutait "sans erreur visible" (on ignore le code de sortie), d'où le
+                // faux positif : le MQTT confirmait alors que rien ne se passait à l'écran.
+                // Solution : utiliser les API natives de l'AccessibilityService / AudioManager
+                // ci-dessous, qui ne nécessitent AUCUNE permission spéciale.
+                case "HOME":
+                    performGlobalAction(GLOBAL_ACTION_HOME);
+                    sendMqttStatus("HOME", "Retour à l'accueil demandé", TARGET_MAC, topic);
+                    break;
+                case "BACK":
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                    sendMqttStatus("BACK", "Retour arrière demandé", TARGET_MAC, topic);
+                    break;
+                case "UP":
+                case "DOWN":
+                case "LEFT":
+                case "RIGHT":
+                case "OK":
+                    // Le pad directionnel n'a d'équivalent GLOBAL_ACTION_DPAD_* que depuis
+                    // Android 13 (API 33). En dessous, il n'existe PAS de méthode fiable
+                    // sans root/app système pour simuler une vraie touche D-pad : le shell
+                    // "input keyevent" échouera silencieusement comme avant.
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        int action;
+                        switch (cmdUpper) {
+                            case "UP": action = GLOBAL_ACTION_DPAD_UP; break;
+                            case "DOWN": action = GLOBAL_ACTION_DPAD_DOWN; break;
+                            case "LEFT": action = GLOBAL_ACTION_DPAD_LEFT; break;
+                            case "RIGHT": action = GLOBAL_ACTION_DPAD_RIGHT; break;
+                            default: action = GLOBAL_ACTION_DPAD_CENTER; break;
+                        }
+                        performGlobalAction(action);
+                        sendMqttStatus(cmdUpper, "Navigation D-pad envoyée", TARGET_MAC, topic);
+                    } else {
+                        Log.w(TAG, cmdUpper + " ignoré : nécessite Android 13+ ou un accès root (voir commentaire).");
+                        sendMqttStatus(cmdUpper, "Non supporté sur cette version d'Android (root requis)", TARGET_MAC, topic);
+                    }
+                    break;
+                case "MENU":
+                    // Pas d'équivalent GLOBAL_ACTION pour "Menu" : tentative best-effort,
+                    // fonctionnera seulement si l'app tourne en root/système.
+                    executerShell("input keyevent 82");
+                    sendMqttStatus("MENU", "Menu demandé (best-effort, peut ne rien faire sans root)", TARGET_MAC, topic);
+                    break;
+                case "VOL_UP":
+                    ajusterVolume(android.media.AudioManager.ADJUST_RAISE);
+                    sendMqttStatus("VOL_UP", "Volume +", TARGET_MAC, topic);
+                    break;
+                case "VOL_DOWN":
+                    ajusterVolume(android.media.AudioManager.ADJUST_LOWER);
+                    sendMqttStatus("VOL_DOWN", "Volume -", TARGET_MAC, topic);
+                    break;
+                case "MUTE":
+                    ajusterVolume(android.media.AudioManager.ADJUST_TOGGLE_MUTE);
+                    sendMqttStatus("MUTE", "Muet demandé", TARGET_MAC, topic);
+                    break;
+                case "POWER":
+                    // Pas d'API app-level pour éteindre réellement l'écran sans root/admin
+                    // d'appareil. On ouvre le dialogue power natif (best-effort).
+                    performGlobalAction(GLOBAL_ACTION_POWER_DIALOG);
+                    sendMqttStatus("POWER", "Menu power ouvert (best-effort, ne met pas en veille directement)", TARGET_MAC, topic);
+                    break;
+                case "PLAYPAUSE":
+                    envoyerToucheMedia(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+                    sendMqttStatus("PLAYPAUSE", "Lecture/Pause demandée", TARGET_MAC, topic);
+                    break;
             }
         } catch (Throwable t) {
             Log.e(TAG, "Erreur traitement commande", t);
@@ -426,14 +1232,29 @@ public class MainSystemService extends AccessibilityService {
     /** Timeout max d'une commande shell avant qu'on la kill (anti-fuite FD/mémoire). */
     private static final long SHELL_HARD_TIMEOUT_MS = 5_000L;
 
+    /**
+     * 🐛 CORRIGÉ : avant, CHAQUE appel à executerShell() créait 3 threads bruts
+     * et illimités (le thread principal + 2 threads "drain" pour stdout/stderr
+     * via drainSilently()), sans passer par le pool borné taskExecutor. Avec les
+     * touches nommées (UP/DOWN/LEFT/RIGHT/OK/...) qui peuvent arriver très vite
+     * en rafale (navigation à distance), ça pouvait créer des dizaines de threads
+     * en quelques secondes — exactement le risque d'ANR documenté sur taskExecutor
+     * plus haut (chaque thread = 256 Ko-1 Mo de RAM rien que pour sa pile).
+     *
+     * Désormais executerShell() passe par le pool borné (max 3 threads AU TOTAL,
+     * partagés avec les autres tâches courtes de l'app), et on vide stdout/stderr
+     * séquentiellement sur ce même thread (pas de threads "drain" séparés) : les
+     * commandes utilisées ici ("input keyevent", "am start", "pidof"...) produisent
+     * peu ou pas de sortie, donc aucun risque réel de blocage.
+     */
     private void executerShell(final String cmd) {
         if (cmd == null || cmd.isEmpty()) return;
-        Thread t = new Thread(() -> {
+        taskExecutor.execute(() -> {
             Process process = null;
             try {
                 process = Runtime.getRuntime().exec(cmd);
-                drainSilently(process.getInputStream());
-                drainSilently(process.getErrorStream());
+                drainSansThread(process.getInputStream());
+                drainSansThread(process.getErrorStream());
 
                 // ⚡ waitFor BORNÉ : si la commande ne finit pas en 5 s, on la
                 // tue de force pour libérer le FD et la RAM associée. Sans ça,
@@ -466,9 +1287,25 @@ public class MainSystemService extends AccessibilityService {
                     try { process.destroy(); } catch (Throwable ignored) {}
                 }
             }
-        }, "BoitierShell");
-        t.setDaemon(true);
-        t.start();
+        });
+    }
+
+    /**
+     * Vide un flux (stdout/stderr) SANS créer de thread séparé — lecture bloquante
+     * simple sur le thread appelant. Adapté aux commandes courtes utilisées par
+     * executerShell() (peu ou pas de sortie). Si un jour tu ajoutes une commande
+     * qui produit BEAUCOUP de sortie sur stdout ET stderr en même temps, reviens
+     * à un drain concurrent (comme drainSilently() plus bas) pour éviter un blocage.
+     */
+    private static void drainSansThread(final java.io.InputStream is) {
+        if (is == null) return;
+        byte[] buf = new byte[1024];
+        try {
+            while (is.read(buf) >= 0) {}
+        } catch (Throwable ignored) {
+        } finally {
+            try { is.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static void drainSilently(final java.io.InputStream is) {

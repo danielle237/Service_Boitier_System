@@ -14,3 +14,4 @@ int style Theme_BoitierSystemService 0x0
 int xml accessibility_service_config 0x0
 int xml backup_rules 0x0
 int xml data_extraction_rules 0x0
+int xml network_security_config 0x0

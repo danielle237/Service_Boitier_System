@@ -213,7 +213,12 @@ public class MqttManager {
                             public void messageArrived(String topic, MqttMessage message) {
                                 try {
                                     if (message == null || message.getPayload() == null) return;
-                                    String payload = new String(message.getPayload());
+                                    // 🐛 BUG ARABE/ACCENTS : new String(bytes) sans charset utilise
+                                    // le charset "par défaut" de la JVM, qui peut varier selon
+                                    // l'environnement. On force UTF-8 explicitement (c'est aussi ce
+                                    // que mosquitto_pub envoie par défaut), sinon les caractères
+                                    // arabes/accentués arrivent corrompus ("???" ou symboles bizarres).
+                                    String payload = new String(message.getPayload(), java.nio.charset.StandardCharsets.UTF_8);
                                     if (payload.trim().isEmpty()) return;
 
                                     MqttMessageListener listener = messageListener;

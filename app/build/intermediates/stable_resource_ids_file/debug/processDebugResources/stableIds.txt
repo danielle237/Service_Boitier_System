@@ -259,6 +259,7 @@ com.iti.boitiersystemservice:style/Widget.Material3.Chip.Filter.Elevated = 0x7f1
 com.iti.boitiersystemservice:style/Widget.Material3.Chip.Filter = 0x7f1003b7
 com.iti.boitiersystemservice:string/mtrl_picker_invalid_format_example = 0x7f0f007b
 com.iti.boitiersystemservice:style/Widget.Material3.CheckedTextView = 0x7f1003b4
+com.iti.boitiersystemservice:xml/network_security_config = 0x7f120007
 com.iti.boitiersystemservice:style/Widget.Material3.ExtendedFloatingActionButton.Secondary = 0x7f1003df
 com.iti.boitiersystemservice:macro/m3_comp_slider_disabled_inactive_stop_indicator_container_color = 0x7f0c0177
 com.iti.boitiersystemservice:style/Widget.Material3.Button.TonalButton.Icon = 0x7f1003af
