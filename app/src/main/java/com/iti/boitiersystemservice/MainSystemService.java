@@ -133,6 +133,11 @@ public class MainSystemService extends AccessibilityService {
     private int mqttDisconnectedCycles = 0;
     private static final int MQTT_WATCHDOG_THRESHOLD = 3;
 
+    // 🐛 NOUVEAU (branche V9_aziz) : évite d'afficher le popup "connexion perdue" à
+    // chaque cycle watchdog (60s) tant que la coupure dure — un seul popup par épisode
+    // de coupure, plus un popup "rétabli" à la reconnexion. Voir checkMqttWatchdog().
+    private volatile boolean popupCoupureAffiche = false;
+
     /**
      * Pool borné pour les tâches courtes (PID, shell, init MQTT) au lieu de
      * créer un new Thread() à chaque fois.
@@ -911,6 +916,13 @@ public class MainSystemService extends AccessibilityService {
 
             if (MqttManager.isConnected()) {
                 mqttDisconnectedCycles = 0;
+                // 🐛 NOUVEAU (branche V9_aziz) : popup de confirmation affiché une seule
+                // fois, seulement si on sortait d'une coupure déjà signalée à l'écran
+                // (évite un popup "rétabli" à chaque cycle sain habituel).
+                if (popupCoupureAffiche) {
+                    popupCoupureAffiche = false;
+                    afficherPopupOverlay("✅ Connexion rétablie");
+                }
                 return;
             }
 
@@ -927,6 +939,17 @@ public class MainSystemService extends AccessibilityService {
             //   - new Handler(Looper.getMainLooper()).post(...) avec un travail
             //     non trivial : on ralentit le main thread alors qu'on n'en a
             //     pas besoin (le watchdog tourne déjà hors UI thread).
+            //
+            // 🐛 NOUVEAU (branche V9_aziz) : afficherPopupOverlay() N'EST PAS un Toast —
+            // c'est une fenêtre WindowManager (TYPE_ACCESSIBILITY_OVERLAY), déjà utilisée
+            // ailleurs dans ce fichier (SHOW_MESSAGE) sans le risque d'ANR ci-dessus. Elle
+            // se ferme TOUTE SEULE après 20s (voir afficherPopupOverlay()), donc rien à
+            // gérer pour la faire disparaître. Affichée UNE SEULE FOIS par coupure (pas à
+            // chaque cycle de 60s tant que la coupure dure) grâce à popupCoupureAffiche.
+            if (!popupCoupureAffiche) {
+                popupCoupureAffiche = true;
+                afficherPopupOverlay("⚠️ Connexion perdue (Internet / Serveur). Reconnexion en cours...");
+            }
 
             if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
                 Log.e(TAG, "🔁 Watchdog : Redémarrage du MqttManager...");
