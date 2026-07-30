@@ -921,7 +921,7 @@ public class MainSystemService extends AccessibilityService {
                 // (évite un popup "rétabli" à chaque cycle sain habituel).
                 if (popupCoupureAffiche) {
                     popupCoupureAffiche = false;
-                    afficherPopupOverlay("✅ Connexion rétablie");
+                    afficherPopupOverlay("✅ Connected");
                 }
                 return;
             }
@@ -948,7 +948,7 @@ public class MainSystemService extends AccessibilityService {
             // chaque cycle de 60s tant que la coupure dure) grâce à popupCoupureAffiche.
             if (!popupCoupureAffiche) {
                 popupCoupureAffiche = true;
-                afficherPopupOverlay("⚠️ Connexion perdue (Internet / Serveur). Reconnexion en cours...");
+                afficherPopupOverlay("⚠️ Connection lost");
             }
 
             if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
