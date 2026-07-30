@@ -40,6 +40,19 @@ public class MqttManager {
     private static final Object lock = new Object();
     private static volatile boolean isInitializing = false;
 
+    // 🐛 CORRECTIF "coupure internet longue = le service ne revient jamais" (branche V9_aziz) :
+    // la boucle de reconnexion dans init() ne s'arrête jamais toute seule (voulu, pour
+    // retenter indéfiniment) — mais si UN SEUL appel client.connect() reste bloqué
+    // anormalement longtemps (comportement réseau incohérent après une coupure prolongée
+    // sur certaines TV), isInitializing reste à `true` POUR TOUJOURS : plus aucune
+    // tentative de reconnexion n'est possible, même quand internet revient, car init()
+    // se contente d'ignorer les appels suivants tant que isInitializing==true.
+    // On mémorise donc l'heure de début de la tentative en cours + le thread qui la fait,
+    // pour pouvoir détecter/débloquer ce cas depuis forceResetIfStuck() ci-dessous.
+    private static volatile long initStartedAtMs = 0L;
+    private static volatile Thread currentInitThread = null;
+    private static final long STUCK_INIT_TIMEOUT_MS = 2 * 60 * 1000L; // 2 min
+
     // ⚡ Indique si l'abonnement aux topics d'écoute est actuellement actif (Subscribed)
     private static volatile boolean isSubscribed = false;
 
@@ -131,6 +144,7 @@ public class MqttManager {
                 return;
             }
             isInitializing = true;
+            initStartedAtMs = System.currentTimeMillis(); // 🐛 voir forceResetIfStuck()
         }
 
         Thread initThread = new Thread(() -> {
@@ -262,8 +276,40 @@ public class MqttManager {
                 }
             }
         }, "MqttManager-init");
+        currentInitThread = initThread; // 🐛 voir forceResetIfStuck()
         initThread.setDaemon(true);
         initThread.start();
+    }
+
+    /**
+     * 🐛 CORRECTIF "coupure internet longue = le service ne revient jamais" (branche V9_aziz) :
+     * à appeler périodiquement (le watchdog de MainSystemService le fait déjà toutes les
+     * 60s). Si une tentative de (re)connexion est "en cours" depuis plus de
+     * STUCK_INIT_TIMEOUT_MS (2 min — largement plus que le temps normal d'un essai +
+     * backoff), on considère le thread comme figé : on l'interrompt de force et on
+     * débloque isInitializing pour qu'un prochain appel à init() puisse repartir sur
+     * un client tout neuf. Sans ça, un seul appel client.connect() bloqué condamne le
+     * service à ne plus jamais se reconnecter, même quand internet revient.
+     *
+     * Ne fait rien si aucune init n'est en cours, ou si elle est en cours depuis peu
+     * (fonctionnement normal) — donc sans effet de bord en usage courant.
+     */
+    public static void forceResetIfStuck() {
+        if (!isInitializing) return;
+        long elapsed = System.currentTimeMillis() - initStartedAtMs;
+        if (elapsed < STUCK_INIT_TIMEOUT_MS) return;
+
+        Log.e(TAG, "🔒 Thread de reconnexion MQTT figé depuis " + (elapsed / 1000) + "s, déblocage forcé.");
+        try {
+            Thread stuck = currentInitThread;
+            if (stuck != null && stuck.isAlive()) {
+                stuck.interrupt();
+            }
+        } catch (Throwable ignored) {}
+
+        synchronized (lock) {
+            isInitializing = false;
+        }
     }
 
     /**

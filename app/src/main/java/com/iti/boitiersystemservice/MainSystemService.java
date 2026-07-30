@@ -7,6 +7,8 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -121,6 +123,12 @@ public class MainSystemService extends AccessibilityService {
     private HandlerThread accessibilityThread;
     private Handler accessibilityHandler;
     private long lastAccessibilityScanMs = 0L;
+
+    // 🐛 CORRECTIF "coupure internet longue = reprise lente" (branche V9_aziz) : sans ça,
+    // la reconnexion MQTT ne dépend que du polling en aveugle (backoff/watchdog toutes les
+    // 60s). Ce callback réagit dès qu'Android signale qu'un réseau redevient disponible,
+    // pour retenter MqttManager.init() immédiatement au lieu d'attendre le prochain cycle.
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     private int mqttDisconnectedCycles = 0;
     private static final int MQTT_WATCHDOG_THRESHOLD = 3;
@@ -772,6 +780,8 @@ public class MainSystemService extends AccessibilityService {
             Log.e(TAG, "Worker accessibilité KO : " + t.getMessage());
         }
 
+        registerNetworkCallback();
+
         // ⚡ INITS EN ARRIÈRE-PLAN (Aucun blocage de l'UI Thread)
         new Thread(() -> {
             try {
@@ -810,6 +820,53 @@ public class MainSystemService extends AccessibilityService {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * 🐛 CORRECTIF "coupure internet longue = reprise lente" (branche V9_aziz) : réagit
+     * dès qu'Android signale qu'un réseau redevient disponible (onAvailable), pour
+     * retenter MqttManager.init() tout de suite au lieu d'attendre le prochain cycle de
+     * backoff/watchdog (jusqu'à 60-180s de latence sinon). Sans effet si déjà connecté
+     * (MqttManager.init() est un no-op dans ce cas, voir MqttManager.java).
+     * Nécessite la permission ACCESS_NETWORK_STATE (voir AndroidManifest.xml).
+     */
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    Log.i(TAG, "🌐 Réseau redevenu disponible, tentative de reconnexion MQTT immédiate.");
+                    if (!MqttManager.isConnected()) {
+                        taskExecutor.execute(() -> {
+                            try {
+                                MqttManager.init(getApplicationContext());
+                                MqttManager.setListener((topic, message) ->
+                                        new Handler(Looper.getMainLooper()).post(() -> traiterCommandeMqtt(message, topic)));
+                            } catch (Throwable t) {
+                                Log.e(TAG, "Erreur reconnexion sur NetworkCallback : " + t.getMessage());
+                            }
+                        });
+                    }
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+            Log.i(TAG, "✅ NetworkCallback enregistré (reprise MQTT réactive).");
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur enregistrement NetworkCallback : " + t.getMessage());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        try {
+            if (networkCallback != null) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+                networkCallback = null;
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void startHeartbeatChain() {
         if (heartbeatScheduler == null || heartbeatScheduler.isShutdown()) {
             heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -841,6 +898,17 @@ public class MainSystemService extends AccessibilityService {
 
     private void checkMqttWatchdog() {
         try {
+            // 🐛 CORRECTIF "coupure internet longue = le service ne revient jamais"
+            // (branche V9_aziz) : après le tout premier redémarrage déclenché par ce
+            // watchdog (bloc plus bas), MqttManager.isInitializing reste bloqué à `true`
+            // tant que le thread de reconnexion n'a pas réussi — même s'il reste figé sur
+            // un appel client.connect() qui ne revient jamais. Ce watchdog seul ne peut
+            // alors plus rien détecter (isConnected() reste juste "false" indéfiniment,
+            // sans jamais redéclencher de nouvelle tentative). forceResetIfStuck() ne fait
+            // rien en fonctionnement normal ; il ne débloque que si une tentative est
+            // réellement figée depuis plus de 2 minutes.
+            MqttManager.forceResetIfStuck();
+
             if (MqttManager.isConnected()) {
                 mqttDisconnectedCycles = 0;
                 return;
@@ -1251,7 +1319,7 @@ public class MainSystemService extends AccessibilityService {
      *
      * Désormais executerShell() passe par le pool borné (max 3 threads AU TOTAL,
      * partagés avec les autres tâches courtes de l'app), et on vide stdout/stderr
-     * séquentiellement sur ce même thread (pas de threads "drain" séparés) : les
+     * séquentiellement sur c²e même thread (pas de threads "drain" séparés) : les
      * commandes utilisées ici ("input keyevent", "am start", "pidof"...) produisent
      * peu ou pas de sortie, donc aucun risque réel de blocage.
      */
@@ -1774,6 +1842,8 @@ public class MainSystemService extends AccessibilityService {
                 accessibilityThread = null;
             }
         } catch (Throwable ignored) {}
+
+        unregisterNetworkCallback();
 
         try {
             if (wakeLock != null && wakeLock.isHeld()) {
