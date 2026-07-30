@@ -43,6 +43,14 @@ public class MqttManager {
     // ⚡ Indique si l'abonnement aux topics d'écoute est actuellement actif (Subscribed)
     private static volatile boolean isSubscribed = false;
 
+    // 🐛 CORRECTIF "IP change = plus aucune commande reçue" (branche V9_aziz) :
+    // le topic de commandes est nommé d'après l'IP locale ("maison/ip/<ip>"), souscrite
+    // une seule fois à la connexion. Si le DHCP réattribue une IP différente sans que la
+    // connexion TCP au broker ne tombe (donc sans connectionLost()/reconnexion auto), on
+    // reste abonné à l'ANCIEN topic pour toujours. On mémorise ici l'IP réellement
+    // souscrite pour pouvoir la comparer à l'IP courante (voir refreshSubscriptionIfIpChanged).
+    private static volatile String subscribedIp = "";
+
     // Caches mémoire pour éviter de bloquer l'UI
     private static volatile String cachedMac = "";
     private static volatile String cachedSerial = "";
@@ -364,11 +372,43 @@ public class MqttManager {
 
                 client.subscribe("maison/ip/" + myIp);
                 isSubscribed = true; // ⚡ Abonnement réussi et actif !
+                subscribedIp = myIp; // 🐛 mémorise l'IP réellement souscrite (voir champ ci-dessus)
                 Log.i(TAG, "✍️ Abonnement aux topics d'écoute réussi.");
             }
         } catch (MqttException e) {
             isSubscribed = false;
             Log.e(TAG, "Erreur abonnements : " + e.getMessage());
+        }
+    }
+
+    /**
+     * 🐛 CORRECTIF changement d'IP en cours de route (branche V9_aziz) : à appeler
+     * périodiquement (le heartbeat de MainSystemService le fait déjà toutes les 60s)
+     * avec l'IP LAN actuelle. Si elle diffère de celle souscrite au démarrage, on
+     * désabonne l'ancien topic "maison/ip/<ancienne_ip>" et on s'abonne au nouveau —
+     * sans attendre une reconnexion complète du client (qui ne se produit pas
+     * forcément si le socket TCP reste ouvert malgré le changement d'IP locale).
+     */
+    public static void refreshSubscriptionIfIpChanged(String currentIp) {
+        if (currentIp == null || currentIp.isEmpty() || currentIp.equals("Indisponible")) return;
+        if (currentIp.equals(subscribedIp)) return;
+
+        try {
+            MqttClient localClient;
+            synchronized (lock) {
+                localClient = client;
+            }
+            if (localClient == null || !localClient.isConnected()) return; // sera repris au prochain connectComplete()
+
+            String previousIp = subscribedIp;
+            if (previousIp != null && !previousIp.isEmpty()) {
+                try { localClient.unsubscribe("maison/ip/" + previousIp); } catch (Throwable ignored) {}
+            }
+            localClient.subscribe("maison/ip/" + currentIp);
+            subscribedIp = currentIp;
+            Log.i(TAG, "🔁 IP LAN changée (" + previousIp + " → " + currentIp + "), resouscription MQTT réussie.");
+        } catch (Throwable t) {
+            Log.e(TAG, "Erreur resouscription après changement d'IP : " + t.getMessage());
         }
     }
 

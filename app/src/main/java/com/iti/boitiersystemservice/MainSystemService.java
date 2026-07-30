@@ -887,6 +887,14 @@ public class MainSystemService extends AccessibilityService {
             }
             cachedLanIp = currentLanIp; // Rafraîchissement du cache en arrière-plan (sans risque d'ANR)
 
+            // 🐛 CORRECTIF "IP change = plus aucune commande reçue" (branche V9_aziz) : le
+            // topic de commandes MQTT ("maison/ip/<ip>") est nommé d'après l'IP locale,
+            // souscrite une seule fois à la connexion (voir MqttManager.subscribeToTopics).
+            // Si le DHCP change l'IP sans faire tomber la connexion TCP au broker, on
+            // restait sourd aux commandes pour toujours. On compare donc l'IP courante à
+            // chaque heartbeat (60s) et on resouscrit au bon topic si elle a changé.
+            MqttManager.refreshSubscriptionIfIpChanged(currentLanIp);
+
             String topic = String.format(HEARTBEAT_TOPIC_TEMPLATE, cachedLanIp);
 
             // ⚡ RÉCUPÉRATION SÉPARÉE DES DEUX ÉTATS MQTT
