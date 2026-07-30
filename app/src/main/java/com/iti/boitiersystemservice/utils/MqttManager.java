@@ -188,7 +188,18 @@ public class MqttManager {
                         }
 
                         MqttConnectOptions options = new MqttConnectOptions();
-                        options.setAutomaticReconnect(true);
+                        // 🐛 CORRECTIF "coupure modem = ne revient jamais tout seul" (branche
+                        // V9_aziz) : automaticReconnect DÉSACTIVÉ. Avant, Paho tentait de
+                        // reconnecter tout seul EN PARALLÈLE de notre propre watchdog qui,
+                        // lui, détruit et recrée un client avec le MÊME clientId après une
+                        // coupure prolongée. Deux connexions avec le même clientId côté
+                        // broker s'éjectent mutuellement (le broker n'autorise qu'une session
+                        // par clientId) → état confus qui ne se stabilisait jamais tout seul,
+                        // et seul un vrai redémarrage du service (couper/rouvrir dans
+                        // Accessibilité) repartait sur une base saine. Désormais, c'est NOUS
+                        // qui gérons 100% de la reconnexion, de façon réactive et immédiate,
+                        // voir connectionLost() plus bas.
+                        options.setAutomaticReconnect(false);
                         options.setCleanSession(true);
                         options.setUserName(USERNAME);
                         options.setPassword(PASSWORD.toCharArray());
@@ -227,8 +238,17 @@ public class MqttManager {
 
                             @Override
                             public void connectionLost(Throwable cause) {
-                                Log.e(TAG, "❌ Connexion perdue.");
+                                Log.e(TAG, "❌ Connexion perdue : " + (cause != null ? cause.getMessage() : "raison inconnue"));
                                 isSubscribed = false; // Connexion coupée -> Plus d'abonnement actif
+
+                                // 🐛 CORRECTIF (branche V9_aziz) : automaticReconnect est
+                                // désactivé (voir plus haut) — c'est ici qu'on reprend la main
+                                // nous-mêmes, IMMÉDIATEMENT à chaque déconnexion (pas seulement
+                                // une fois toutes les 3 min via le watchdog externe). isInitializing
+                                // est déjà à false à ce stade (la connexion initiale avait réussi,
+                                // le thread qui l'a établie est déjà sorti de sa boucle), donc
+                                // cet appel démarre bien une nouvelle tentative propre.
+                                init(appContext);
                             }
 
                             @Override
