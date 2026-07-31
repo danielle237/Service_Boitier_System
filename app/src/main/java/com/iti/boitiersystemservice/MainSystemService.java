@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -892,6 +893,30 @@ public class MainSystemService extends AccessibilityService {
         }
     }
 
+    /**
+     * 🐛 NOUVEAU (branche V9_aziz) : distingue "pas d'internet du tout" de "internet OK
+     * mais serveur (broker MQTT) injoignable", en s'appuyant sur la validation de
+     * connectivité d'Android (NET_CAPABILITY_VALIDATED). C'est le même mécanisme
+     * qu'utilise Android pour afficher/enlever le petit "!" ou "pas d'internet" sous une
+     * connexion WiFi dans les réglages système : Android a lui-même vérifié un accès
+     * internet réel (pas juste un lien local vers le routeur/modem), donc pas besoin
+     * qu'on fasse nos propres requêtes de test.
+     *
+     * @return true si Android considère qu'il y a un accès internet validé.
+     */
+    private boolean internetValide() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network network = cm.getActiveNetwork();
+            if (network == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void refreshWakelock() {
         try {
             if (wakeLock != null) {
@@ -948,7 +973,12 @@ public class MainSystemService extends AccessibilityService {
             // chaque cycle de 60s tant que la coupure dure) grâce à popupCoupureAffiche.
             if (!popupCoupureAffiche) {
                 popupCoupureAffiche = true;
-                afficherPopupOverlay("⚠️ Connection lost");
+                // 🐛 NOUVEAU (branche V9_aziz) : message différent selon la cause réelle,
+                // voir internetValide() ci-dessus.
+                String messageCoupure = internetValide()
+                        ? "⚠️ Internet OK, server unreachable"
+                        : "⚠️ No internet connection";
+                afficherPopupOverlay(messageCoupure);
             }
 
             if (mqttDisconnectedCycles >= MQTT_WATCHDOG_THRESHOLD) {
