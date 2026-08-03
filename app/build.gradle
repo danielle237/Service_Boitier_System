@@ -2,6 +2,18 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+// 🐛 NOUVEAU (branche V9_aziz) : numéro de build auto-incrémenté à chaque compilation
+// (assembleDebug/assembleRelease), stocké dans version.properties (à versionner dans
+// git pour que le compteur soit partagé entre les postes, ou à ignorer si chacun veut
+// son propre compteur local). Utilisé dans le nom de l'APK généré pour savoir
+// exactement quelle build est installée sur quel boîtier (ex: v1.0-build42).
+def versionPropsFile = file('version.properties')
+def versionProps = new Properties()
+if (versionPropsFile.canRead()) {
+    versionProps.load(new FileInputStream(versionPropsFile))
+}
+def appBuildNumber = (versionProps['BUILD_NUMBER'] ?: '1').toInteger()
+
 android {
     namespace 'com.iti.boitiersystemservice'
     compileSdk {
@@ -15,7 +27,7 @@ android {
         minSdk 24
         targetSdk 36
         versionCode 1
-        versionName "1.0"
+        versionName "2.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -29,6 +41,36 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+// 🐛 NOUVEAU (branche V9_aziz) : renomme l'APK généré pour y inclure la version et le
+// numéro de build courant (ex: BoitierSystem-v1.0-build42-debug.apk). L'ancienne API
+// "android.applicationVariants" est supprimée depuis AGP 9 — on utilise la nouvelle
+// API officielle "androidComponents" (Variant API).
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.forEach { output ->
+            def versionName = output.versionName.getOrElse("dev")
+            output.outputFileName.set("BoitierSystem-v${versionName}-build${appBuildNumber}-${variant.name}.apk")
+        }
+    }
+}
+
+// 🐛 NOUVEAU (branche V9_aziz) : incrémente et persiste le numéro de build APRÈS chaque
+// compilation réussie (assembleDebug/assembleRelease) — donc le prochain build aura un
+// numéro différent, tandis que l'APK qu'on vient de produire garde le numéro affiché
+// dans son nom (voir appBuildNumber ci-dessus).
+afterEvaluate {
+    tasks.matching { it.name in ['assembleDebug', 'assembleRelease'] }.configureEach { assembleTask ->
+        assembleTask.doLast {
+            def props = new Properties()
+            if (versionPropsFile.canRead()) {
+                props.load(new FileInputStream(versionPropsFile))
+            }
+            props['BUILD_NUMBER'] = (appBuildNumber + 1).toString()
+            versionPropsFile.withWriter { w -> props.store(w, 'Numéro de build auto-incrémenté - ne pas éditer à la main') }
+        }
     }
 }
 
