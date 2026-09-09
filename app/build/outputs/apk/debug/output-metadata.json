@@ -4,7 +4,7 @@
     "type": "APK",
     "kind": "Directory"
   },
-  "applicationId": "com.iti.boitiersystemservice",
+  "applicationId": "com.eis.service",
   "variantName": "debug",
   "elements": [
     {
@@ -13,7 +13,7 @@
       "attributes": [],
       "versionCode": 1,
       "versionName": "2.0",
-      "outputFile": "BoitierSystem-v2.0-build4-debug.apk"
+      "outputFile": "BoitierSystem-v2.0-build6-debug.apk"
     }
   ],
   "elementType": "File",

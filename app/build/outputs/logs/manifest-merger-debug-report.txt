@@ -53,7 +53,7 @@ MERGED from [androidx.localbroadcastmanager:localbroadcastmanager:1.0.0] C:\User
 MERGED from [androidx.print:print:1.0.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\23f52d089339004108e4d1b6cb1d3f0e\workspace\transformed\print-1.0.0\AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.arch.core:core-runtime:2.2.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\6610f3d90e765a1224d1d9b57c2ca6c6\workspace\transformed\core-runtime-2.2.0\AndroidManifest.xml:17:1-22:12
 	package
-		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:4:5-43
+		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:4:5-30
 		INJECTED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml
 	android:versionName
 		INJECTED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml
@@ -160,7 +160,7 @@ MERGED from [androidx.startup:startup-runtime:1.1.1] C:\Users\hp\.gradle\caches\
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:34:9-69
 	tools:replace
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:35:9-44
-service#com.iti.boitiersystemservice.MainSystemService
+service#com.eis.service.MainSystemService
 ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:37:9-54:19
 	android:enabled
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:39:13-35
@@ -171,7 +171,7 @@ ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:37:9-54:19
 	android:foregroundServiceType
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:41:13-55
 	android:name
-		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:38:13-46
+		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:38:13-61
 intent-filter#action:name:android.accessibilityservice.AccessibilityService
 ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:43:13-45:29
 action#android.accessibilityservice.AccessibilityService
@@ -190,14 +190,14 @@ ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:51:13-53:7
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:53:17-69
 	android:name
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:52:17-60
-receiver#com.iti.boitiersystemservice.BootReceiver
+receiver#com.eis.service.BootReceiver
 ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:56:9-75:20
 	android:enabled
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:58:13-35
 	android:exported
 		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:59:13-36
 	android:name
-		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:57:13-41
+		ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:57:13-56
 intent-filter#action:name:android.intent.action.BOOT_COMPLETED+action:name:android.intent.action.LOCKED_BOOT_COMPLETED+action:name:android.intent.action.MY_PACKAGE_REPLACED+action:name:android.intent.action.QUICKBOOT_POWERON+action:name:android.intent.action.USER_PRESENT+action:name:com.htc.intent.action.QUICKBOOT_POWERON+action:name:com.iti.boitiersystemservice.ACTION_WAKEUP
 ADDED from C:\Service_Boitier_System\app\src\main\AndroidManifest.xml:60:13-74:29
 	android:priority
@@ -368,7 +368,7 @@ ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transfor
 		ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:24:9-44
 	android:name
 		ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:23:9-81
-permission#com.iti.boitiersystemservice.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+permission#com.eis.service.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
 ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:22:5-24:47
 	android:protectionLevel
 		ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:24:9-44
@@ -378,7 +378,7 @@ uses-permission#${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
 ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:26:5-97
 	android:name
 		ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:26:22-94
-uses-permission#com.iti.boitiersystemservice.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+uses-permission#com.eis.service.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
 ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:26:5-97
 	android:name
 		ADDED from [androidx.core:core:1.13.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\a0091697db3ccc88bde840ab92cc174b\workspace\transformed\core-1.13.0\AndroidManifest.xml:26:22-94

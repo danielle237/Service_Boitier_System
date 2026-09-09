@@ -1,74 +1,74 @@
 [
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/xml_backup_rules.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/xml/backup_rules.xml"
+        "merged": "com.eis.service.app-debug-3:/xml_accessibility_service_config.xml.flat",
+        "source": "com.eis.service.app-main-5:/xml/accessibility_service_config.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xhdpi_ic_launcher_round.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xhdpi/ic_launcher_round.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xhdpi_ic_launcher.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xhdpi/ic_launcher.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xxxhdpi_ic_launcher_round.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xxxhdpi/ic_launcher_round.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-mdpi_ic_launcher.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-mdpi/ic_launcher.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/drawable_ic_launcher_foreground.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/drawable/ic_launcher_foreground.xml"
+        "merged": "com.eis.service.app-debug-3:/xml_data_extraction_rules.xml.flat",
+        "source": "com.eis.service.app-main-5:/xml/data_extraction_rules.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-mdpi_ic_launcher.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-mdpi/ic_launcher.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-anydpi-v26_ic_launcher_round.xml.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-anydpi-v26/ic_launcher_round.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-anydpi-v26_ic_launcher_round.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-anydpi-v26/ic_launcher_round.xml"
+        "merged": "com.eis.service.app-debug-3:/xml_backup_rules.xml.flat",
+        "source": "com.eis.service.app-main-5:/xml/backup_rules.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-anydpi-v26_ic_launcher.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-anydpi-v26/ic_launcher.xml"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xxxhdpi_ic_launcher_round.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xxxhdpi/ic_launcher_round.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xxhdpi_ic_launcher.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xxhdpi/ic_launcher.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-hdpi_ic_launcher.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-hdpi/ic_launcher.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/xml_data_extraction_rules.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/xml/data_extraction_rules.xml"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xxhdpi_ic_launcher.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xxhdpi/ic_launcher.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-hdpi_ic_launcher.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-hdpi/ic_launcher.webp"
+        "merged": "com.eis.service.app-debug-3:/xml_network_security_config.xml.flat",
+        "source": "com.eis.service.app-main-5:/xml/network_security_config.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/xml_network_security_config.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/xml/network_security_config.xml"
+        "merged": "com.eis.service.app-debug-3:/mipmap-mdpi_ic_launcher_round.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-mdpi/ic_launcher_round.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/xml_accessibility_service_config.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/xml/accessibility_service_config.xml"
+        "merged": "com.eis.service.app-debug-3:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-anydpi-v26/ic_launcher.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xxhdpi_ic_launcher_round.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xxhdpi/ic_launcher_round.webp"
+        "merged": "com.eis.service.app-debug-3:/drawable_ic_launcher_foreground.xml.flat",
+        "source": "com.eis.service.app-main-5:/drawable/ic_launcher_foreground.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/drawable_ic_launcher_background.xml.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/drawable/ic_launcher_background.xml"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xxhdpi_ic_launcher_round.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xxhdpi/ic_launcher_round.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xxxhdpi_ic_launcher.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xxxhdpi/ic_launcher.webp"
+        "merged": "com.eis.service.app-debug-3:/drawable_ic_launcher_background.xml.flat",
+        "source": "com.eis.service.app-main-5:/drawable/ic_launcher_background.xml"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-hdpi_ic_launcher_round.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-hdpi/ic_launcher_round.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xxxhdpi_ic_launcher.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xxxhdpi/ic_launcher.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-mdpi_ic_launcher_round.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-mdpi/ic_launcher_round.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-xhdpi_ic_launcher_round.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-xhdpi/ic_launcher_round.webp"
     },
     {
-        "merged": "com.iti.boitiersystemservice.app-debug-3:/mipmap-xhdpi_ic_launcher.webp.flat",
-        "source": "com.iti.boitiersystemservice.app-main-5:/mipmap-xhdpi/ic_launcher.webp"
+        "merged": "com.eis.service.app-debug-3:/mipmap-hdpi_ic_launcher_round.webp.flat",
+        "source": "com.eis.service.app-main-5:/mipmap-hdpi/ic_launcher_round.webp"
     }
 ]

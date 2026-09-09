@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.iti.boitiersystemservice"
+    package="com.eis.service"
     android:versionCode="1"
     android:versionName="2.0" >
 
@@ -30,10 +30,10 @@
     </queries>
 
     <permission
-        android:name="com.iti.boitiersystemservice.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        android:name="com.eis.service.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
         android:protectionLevel="signature" />
 
-    <uses-permission android:name="com.iti.boitiersystemservice.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
+    <uses-permission android:name="com.eis.service.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
 
     <application
         android:allowBackup="true"
@@ -46,7 +46,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true" >
         <service
-            android:name="com.iti.boitiersystemservice.MainSystemService"
+            android:name="com.eis.service.MainSystemService"
             android:enabled="true"
             android:exported="true"
             android:foregroundServiceType="specialUse"
@@ -65,7 +65,7 @@
         </service>
 
         <receiver
-            android:name="com.iti.boitiersystemservice.BootReceiver"
+            android:name="com.eis.service.BootReceiver"
             android:enabled="true"
             android:exported="true" >
             <intent-filter android:priority="999" >
@@ -88,7 +88,7 @@
 
         <provider
             android:name="androidx.startup.InitializationProvider"
-            android:authorities="com.iti.boitiersystemservice.androidx-startup"
+            android:authorities="com.eis.service.androidx-startup"
             android:exported="false" >
             <meta-data
                 android:name="androidx.emoji2.text.EmojiCompatInitializer"

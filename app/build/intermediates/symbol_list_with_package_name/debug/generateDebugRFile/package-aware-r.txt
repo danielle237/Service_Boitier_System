@@ -1,4 +1,4 @@
-com.iti.boitiersystemservice
+com.eis.service
 color black
 color purple_200
 color purple_500

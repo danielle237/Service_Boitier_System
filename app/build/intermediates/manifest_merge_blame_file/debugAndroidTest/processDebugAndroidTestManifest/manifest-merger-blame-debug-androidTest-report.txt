@@ -1,26 +1,26 @@
 1<?xml version="1.0" encoding="utf-8"?>
 2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-3    package="com.iti.boitiersystemservice.test" >
+3    package="com.eis.service.test" >
 4
 5    <uses-sdk
-5-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:5:5-74
+5-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:5:5-74
 6        android:minSdkVersion="24"
-6-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:5:15-41
+6-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:5:15-41
 7        android:targetSdkVersion="36" />
-7-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:5:42-71
+7-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:5:42-71
 8
 9    <instrumentation
-9-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:7:5-11:78
+9-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:7:5-11:65
 10        android:name="androidx.test.runner.AndroidJUnitRunner"
-10-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:7:22-76
+10-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:7:22-76
 11        android:functionalTest="false"
-11-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:10:22-52
+11-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:10:22-52
 12        android:handleProfiling="false"
-12-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:9:22-53
-13        android:label="Tests for com.iti.boitiersystemservice"
-13-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:11:22-76
-14        android:targetPackage="com.iti.boitiersystemservice" />
-14-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest15234712529809661504.xml:8:22-74
+12-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:9:22-53
+13        android:label="Tests for com.eis.service"
+13-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:11:22-63
+14        android:targetPackage="com.eis.service" />
+14-->C:\Service_Boitier_System\app\build\intermediates\tmp\manifest\androidTest\debug\tempFile1ProcessTestManifest2454791055780180339.xml:8:22-61
 15
 16    <uses-permission android:name="android.permission.REORDER_TASKS" />
 16-->[androidx.test:core:1.7.0] C:\Users\hp\.gradle\caches\9.3.1\transforms\14b9e5271d89abe2b1ece0ae52755913\workspace\transformed\core-1.7.0\AndroidManifest.xml:24:5-72

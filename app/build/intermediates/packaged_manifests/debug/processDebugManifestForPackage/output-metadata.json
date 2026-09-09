@@ -4,7 +4,7 @@
     "type": "PACKAGED_MANIFESTS",
     "kind": "Directory"
   },
-  "applicationId": "com.iti.boitiersystemservice",
+  "applicationId": "com.eis.service",
   "variantName": "debug",
   "elements": [
     {

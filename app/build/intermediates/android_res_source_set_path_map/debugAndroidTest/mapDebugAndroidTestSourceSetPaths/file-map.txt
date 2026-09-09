@@ -1,4 +1,4 @@
-com.iti.boitiersystemservice.test.app-updated_navigation_xml-0 C:\Service_Boitier_System\app\build\generated\updated_navigation_xml\debugAndroidTest
-com.iti.boitiersystemservice.test.app-packageDebugAndroidTestResources-1 C:\Service_Boitier_System\app\build\intermediates\incremental\debugAndroidTest\packageDebugAndroidTestResources\merged.dir
-com.iti.boitiersystemservice.test.app-packageDebugAndroidTestResources-2 C:\Service_Boitier_System\app\build\intermediates\incremental\debugAndroidTest\packageDebugAndroidTestResources\stripped.dir
-com.iti.boitiersystemservice.test.app-debugAndroidTest-3 C:\Service_Boitier_System\app\build\intermediates\merged_res\debugAndroidTest\mergeDebugAndroidTestResources
+com.eis.service.test.app-updated_navigation_xml-0 C:\Service_Boitier_System\app\build\generated\updated_navigation_xml\debugAndroidTest
+com.eis.service.test.app-packageDebugAndroidTestResources-1 C:\Service_Boitier_System\app\build\intermediates\incremental\debugAndroidTest\packageDebugAndroidTestResources\merged.dir
+com.eis.service.test.app-packageDebugAndroidTestResources-2 C:\Service_Boitier_System\app\build\intermediates\incremental\debugAndroidTest\packageDebugAndroidTestResources\stripped.dir
+com.eis.service.test.app-debugAndroidTest-3 C:\Service_Boitier_System\app\build\intermediates\merged_res\debugAndroidTest\mergeDebugAndroidTestResources

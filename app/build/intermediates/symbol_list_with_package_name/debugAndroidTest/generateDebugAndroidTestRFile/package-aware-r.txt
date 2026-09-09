@@ -1,1 +1,1 @@
-com.iti.boitiersystemservice.test
+com.eis.service.test

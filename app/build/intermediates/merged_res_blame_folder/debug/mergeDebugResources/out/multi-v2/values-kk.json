@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.iti.boitiersystemservice.app-mergeDebugResources-1:/values-kk/values-kk.xml",
+            "outputFile": "com.eis.service.app-mergeDebugResources-1:/values-kk/values-kk.xml",
             "map": [
                 {
                     "source": "C:\\Users\\hp\\.gradle\\caches\\9.3.1\\transforms\\92117c11af8aafd06a6c18be1d9a0c3d\\workspace\\transformed\\appcompat-1.7.1\\res\\values-kk\\values-kk.xml",

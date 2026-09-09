@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.iti.boitiersystemservice.app-mergeDebugResources-1:/values-bn/values-bn.xml",
+            "outputFile": "com.eis.service.app-mergeDebugResources-1:/values-bn/values-bn.xml",
             "map": [
                 {
                     "source": "C:\\Users\\hp\\.gradle\\caches\\9.3.1\\transforms\\a0091697db3ccc88bde840ab92cc174b\\workspace\\transformed\\core-1.13.0\\res\\values-bn\\values-bn.xml",

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    package="com.iti.boitiersystemservice">
+    package="com.eis.service">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -35,7 +35,7 @@
         tools:replace="android:allowBackup">
 
         <service
-            android:name=".MainSystemService"
+            android:name="com.eis.service.MainSystemService"
             android:enabled="true"
             android:exported="true"
             android:foregroundServiceType="specialUse"
@@ -54,7 +54,7 @@
         </service>
 
         <receiver
-            android:name=".BootReceiver"
+            android:name="com.eis.service.BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter android:priority="999">

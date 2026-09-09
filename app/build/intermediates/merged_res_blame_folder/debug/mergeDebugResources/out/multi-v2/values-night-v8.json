@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.iti.boitiersystemservice.app-mergeDebugResources-1:/values-night-v8/values-night-v8.xml",
+            "outputFile": "com.eis.service.app-mergeDebugResources-1:/values-night-v8/values-night-v8.xml",
             "map": [
                 {
                     "source": "C:\\Service_Boitier_System\\app\\src\\main\\res\\values-night\\themes.xml",
